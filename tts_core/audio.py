@@ -1,0 +1,31 @@
+from collections.abc import Iterator
+
+from . import const
+from .synthesis import SynthesisError
+
+
+def pcm_packets(frames: Iterator[bytes], sample_rate: int, *, fast_start: bool) -> Iterator[bytes]:
+    if sample_rate < const.MIN_PCM_SAMPLE_RATE:
+        raise SynthesisError("Invalid PCM sample rate.")
+
+    steady_bytes = sample_rate * const.PCM_PACKET_MS // 1000 * const.PCM_SAMPLE_BYTES
+    startup_bytes = sample_rate * const.PCM_START_MS // 1000 * const.PCM_SAMPLE_BYTES
+    startup_packets_left = const.PCM_START_PACKETS if fast_start else 0
+    pending_packet = bytearray()
+    for frame in frames:
+        if len(frame) % const.PCM_SAMPLE_BYTES:
+            raise SynthesisError("Invalid PCM frame.")
+        remaining_frame = memoryview(frame)
+        while remaining_frame:
+            target_bytes = startup_bytes if startup_packets_left else steady_bytes
+            take = min(target_bytes - len(pending_packet), len(remaining_frame))
+            pending_packet.extend(remaining_frame[:take])
+            remaining_frame = remaining_frame[take:]
+            if len(pending_packet) != target_bytes:
+                continue
+            yield bytes(pending_packet)
+            pending_packet.clear()
+            if startup_packets_left:
+                startup_packets_left -= 1
+    if pending_packet:
+        yield bytes(pending_packet)
