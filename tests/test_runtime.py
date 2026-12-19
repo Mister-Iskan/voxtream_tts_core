@@ -1,23 +1,49 @@
 from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Queue
 from threading import Event
 from unittest import TestCase
-
-from tts_core.runtime import (
-    SpeechRequest,
-    SpeechRuntime,
-    prepare_playback_groups,
-)
-from tts_core.synthesis import SynthesisError
+from unittest.mock import patch
 
 from tts_core import const
+from tts_core.protocol import SpeakCommand, SpeakParams
+from tts_core.runtime import VoXtreamAPI
+from tts_core.session import SpeechSession
+from tts_core.synthesis import SynthesisError
 
 
-def request(request_id: str, text: str) -> SpeechRequest:
-    return SpeechRequest(request_id, text, "ru", "female", True)
+def request(request_id: str, text: str, *, rate: float = const.DEFAULT_SPEAKING_RATE) -> SpeakCommand:
+    params = SpeakParams(text=text, language="ru", voice="female", cleanup=True, speakingRate=rate)
+    return SpeakCommand(id=request_id, params=params)
 
 
-class SpeechRuntimeTests(TestCase):
+class VoXtreamAPITests(TestCase):
+    def test_blocked_packet_waits_for_notification_and_skip_wakes_it(self):
+        command = request("blocked", "текст")
+        session = SpeechSession(command.request_id, command.params)
+        cancelled = session.begin_group(0)
+        for _ in range(const.PREFETCH_PACKETS):
+            self.assertTrue(session.reserve_audio_slot(cancelled))
+        waiting = Event()
+        original_wait = session._capacity.wait
+
+        def wait(timeout=None):
+            waiting.set()
+            return original_wait(timeout)
+
+        with (
+            patch.object(session._capacity, "wait", side_effect=wait) as blocked,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(session.reserve_audio_slot, cancelled)
+            try:
+                self.assertTrue(waiting.wait(1))
+                session.skip(0)
+                self.assertFalse(result.result(timeout=1))
+                blocked.assert_called_with(None)
+            finally:
+                session.acknowledge_audio()
+
     def test_prefetch_waits_for_playback_capacity_and_resumes(self):
         events = Queue()
         calls = Queue()
@@ -29,10 +55,10 @@ class SpeechRuntimeTests(TestCase):
                 calls.put((voice, speaking_rate))
                 yield b"\x02\x01"
 
-        runtime = SpeechRuntime(events.put, FakeEngine)
+        runtime = VoXtreamAPI(events.put, FakeEngine)
         self.addCleanup(runtime.close)
         long_text = " ".join(["Слова для проверки ограниченной очереди. " * 4] * 16)
-        runtime.submit(request("chapter", long_text)._replace(speaking_rate=5.1))
+        request("chapter", long_text, rate=5.1).execute(runtime)
         started = events.get(timeout=2)
         self.assertGreater(started["totalSentences"], const.PREFETCH_PACKETS)
         for index in range(const.PREFETCH_PACKETS):
@@ -60,46 +86,46 @@ class SpeechRuntimeTests(TestCase):
                     cancel.wait(timeout=2)
                 yield b"\x02\x01"
 
-        runtime = SpeechRuntime(received.put, FakeEngine)
+        runtime = VoXtreamAPI(received.put, FakeEngine)
         self.addCleanup(runtime.close)
-        runtime.submit(request("old", "старый"))
+        request("old", "старый").execute(runtime)
         self.assertEqual(received.get(timeout=2)["event"], "started")
         self.assertTrue(started.wait(timeout=2))
-        runtime.submit(request("new", "новый"))
+        request("new", "новый").execute(runtime)
         events = [received.get(timeout=2) for _ in range(3)]
         self.assertEqual([(item["id"], item["event"]) for item in events], [("new", "started"), ("new", "audio"), ("new", "completed")])
         self.assertEqual(engine_calls, ["init"])
 
     def test_cleanup_preserves_numbers(self):
         source = "**В 19 веке.** Значение меньше 3, а затем выросло до 429."
-        chunks = prepare_playback_groups(request("numbers", source))
+        chunks = VoXtreamAPI.prepare_playback_groups(request("numbers", source).params)
         self.assertEqual(" ".join(chunks), "В 19 веке. Значение меньше 3, а затем выросло до 429.")
 
     def test_cleanup_joins_only_adjacent_line_break_hyphenation(self):
         source = "Длинное предло-\nжение, полу\u00ad\nстрока и само\u00adлёт. Сине-зелёный. Продолже-\n\nНовый абзац."
-        chunks = prepare_playback_groups(request("wrapped", source))
+        chunks = VoXtreamAPI.prepare_playback_groups(request("wrapped", source).params)
         self.assertEqual(" ".join(chunks), "Длинное предложение, полустрока и самолёт. Сине-зелёный. Продолже- Новый абзац.")
 
     def test_playback_grouping_preserves_short_and_long_text(self):
         first = "Это проверка быстрого старта."
         second = "Диктор не ждёт, пока будет озвучен весь абзац."
-        prepared = request("first", f"{first} {second}")
-        self.assertEqual(prepare_playback_groups(prepared), [prepared.text])
+        prepared = request("first", f"{first} {second}").params
+        self.assertEqual(VoXtreamAPI.prepare_playback_groups(prepared), [prepared.text])
         long_text = "А" * (const.PLAYBACK_GROUP_MAX_CHARS * 3)
-        chunks = prepare_playback_groups(request("unbroken", long_text))
+        chunks = VoXtreamAPI.prepare_playback_groups(request("unbroken", long_text).params)
         self.assertEqual("".join(chunks), long_text)
         self.assertTrue(all(0 < len(chunk) <= const.PLAYBACK_GROUP_MAX_CHARS for chunk in chunks))
 
     def test_playback_grouping_prefers_the_last_punctuation_before_the_limit(self):
         first = f"{'А' * 380}. {'Б' * 98}!"
         second = " ".join(["бета"] * 70)
-        prepared = request("punctuation", f"{first} {second}")
-        self.assertEqual(prepare_playback_groups(prepared), [first, second])
+        prepared = request("punctuation", f"{first} {second}").params
+        self.assertEqual(VoXtreamAPI.prepare_playback_groups(prepared), [first, second])
 
     def test_playback_grouping_uses_a_space_before_a_long_word(self):
         word = "Б" * (const.PLAYBACK_GROUP_MAX_CHARS - 1)
-        prepared = request("space", f"Начало {word} дальше")
-        self.assertEqual(prepare_playback_groups(prepared), ["Начало", word, "дальше"])
+        prepared = request("space", f"Начало {word} дальше").params
+        self.assertEqual(VoXtreamAPI.prepare_playback_groups(prepared), ["Начало", word, "дальше"])
 
     def test_worker_accepts_another_request_after_error_event_cannot_be_written(self):
         events = Queue()
@@ -119,13 +145,13 @@ class SpeechRuntimeTests(TestCase):
                 raise BrokenPipeError()
             events.put((event["id"], event["event"]))
 
-        runtime = SpeechRuntime(emit, FakeEngine)
+        runtime = VoXtreamAPI(emit, FakeEngine)
         self.addCleanup(runtime.close)
-        runtime.submit(request("failed", "Ошибка."))
+        request("failed", "Ошибка.").execute(runtime)
         self.assertEqual(events.get(timeout=2), ("failed", "started"))
         self.assertTrue(broken_pipe.wait(timeout=2))
 
-        runtime.submit(request("next", "Дальше."))
+        request("next", "Дальше.").execute(runtime)
         self.assertEqual([events.get(timeout=2) for _ in range(3)], [
             ("next", "started"), ("next", "audio"), ("next", "completed"),
         ])
@@ -146,10 +172,10 @@ class SpeechRuntimeTests(TestCase):
                 if finish.wait(timeout=2) and not cancel.is_set():
                     yield marker
 
-        runtime = SpeechRuntime(events.put, FakeStreamingEngine)
+        runtime = VoXtreamAPI(events.put, FakeStreamingEngine)
         self.addCleanup(runtime.close)
         self.addCleanup(finish.set)
-        runtime.submit(request("stream", "Длинный фрагмент.")._replace(speaking_rate=3.4))
+        request("stream", "Длинный фрагмент.", rate=3.4).execute(runtime)
         self.assertEqual(events.get(timeout=2)["event"], "started")
         first = events.get(timeout=1)
         self.assertEqual((first["mimeType"], first["sampleRate"], first["sentenceIndex"]), ("audio/pcm", 24_000, 0))
@@ -173,9 +199,9 @@ class SpeechRuntimeTests(TestCase):
                 finally:
                     released.set()
 
-        runtime = SpeechRuntime(events.put, FakeStreamingEngine)
+        runtime = VoXtreamAPI(events.put, FakeStreamingEngine)
         self.addCleanup(runtime.close)
-        runtime.submit(request("blocked", "Чтение без подтверждений."))
+        request("blocked", "Чтение без подтверждений.").execute(runtime)
         self.assertEqual(events.get(timeout=2)["event"], "started")
         for _ in range(const.PREFETCH_PACKETS):
             self.assertEqual(events.get(timeout=1)["event"], "audio")
@@ -206,11 +232,11 @@ class SpeechRuntimeTests(TestCase):
                 if not cancel.is_set():
                     yield marker
 
-        runtime = SpeechRuntime(events.put, FakeStreamingEngine)
+        runtime = VoXtreamAPI(events.put, FakeStreamingEngine)
         self.addCleanup(runtime.close)
         self.addCleanup(finish.set)
         text = f"{'А' * 480}. {'Б' * 480}."
-        runtime.submit(request("skip", text))
+        request("skip", text).execute(runtime)
         self.assertEqual(events.get(timeout=2)["totalSentences"], 2)
         self.assertEqual(events.get(timeout=2)["sentenceIndex"], 0)
         runtime.skip("skip", 0)

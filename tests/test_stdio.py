@@ -13,7 +13,7 @@ import tts_core
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = """
-from tts_core import runner, SpeechRuntime
+from tts_core import runner, runtime
 
 class FixtureEngine:
     sample_rate = 24000
@@ -25,10 +25,7 @@ class FixtureEngine:
         for _ in range(18):
             yield b"\\x02\\x01" * 1920
 
-def build_runtime(emit, engine_factory):
-    return SpeechRuntime(emit, FixtureEngine)
-
-runner.SpeechRuntime = build_runtime
+runtime.create_voxtream_wrapper = lambda *, voices_dir, language: FixtureEngine()
 raise SystemExit(runner.run_bridge())
 """
 
@@ -136,3 +133,20 @@ class StdioContractTests(TestCase):
                 self.assertNotEqual(process.wait(timeout=4), 0)
             finally:
                 process.kill()
+
+    def test_control_commands_are_processed_while_pcm_is_blocked(self):
+        with fixture_process() as (process, lines):
+            params = {"text": "Test.", "language": "en", "voice": "male", "cleanup": False}
+            for request_id in ("skip", "cancel", "next"):
+                send(process, {"action": "speak", "id": request_id, "params": params})
+                first = json.loads(lines.get(timeout=5))
+                self.assertEqual((first["id"], first["event"]), (request_id, "started"))
+                for _ in range(3):
+                    self.assertEqual(json.loads(lines.get(timeout=5))["event"], "audio")
+                if request_id == "skip":
+                    send(process, {"action": "skip", "id": request_id, "sentenceIndex": 0})
+                    self.assertEqual(json.loads(lines.get(timeout=5)), {"id": request_id, "event": "completed"})
+                elif request_id == "cancel":
+                    send(process, {"action": "cancel", "id": request_id})
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=5), 0)

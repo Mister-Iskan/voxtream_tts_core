@@ -1,4 +1,4 @@
-import os
+import json
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
@@ -6,39 +6,36 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock
 
-from tts_core.protocol import parse_command
-from tts_core.runner import _run_commands
+from tts_core.bridge import Bridge
+from tts_core.protocol import SpeakCommand, SpeakParams
+from tts_core.runtime import VoXtreamAPI
+from tts_core.synthesis import SynthesisError
 from tts_core.synthesis.voice_sample import VoiceSample
-
-from tts_core import (
-    SpeechRequest,
-    SpeechRuntime,
-    SynthesisError,
-    VoXtreamEngine,
-)
 
 
 class IteratorEngine:
     sample_rate = 24_000
 
     def iter_pcm(self, *args, **kwargs):
-        return iter((bytes(10),))
+        yield bytes(10)
 
 
-def selection(name: str) -> SpeechRequest:
-    return SpeechRequest(name, "A phrase.", "en", "male", False)
+def selection(name: str, text: str = "A phrase.") -> SpeakCommand:
+    return SpeakCommand(id=name, params=SpeakParams(text=text, language="en", voice="male", cleanup=False))
 
 
 class LifecycleTests(TestCase):
-    def test_optional_iterator_close_and_skip_before_started(self):
+    def test_skip_before_started_defers_model_initialization(self):
         events = Queue()
-        runtime = SpeechRuntime(events.put, IteratorEngine)
+        factory = Mock(side_effect=IteratorEngine)
+        runtime = VoXtreamAPI(events.put, factory)
         self.addCleanup(runtime.close)
         with runtime._condition:
-            runtime.submit(selection("skip"))
+            selection("skip").execute(runtime)
             runtime.skip("skip", 0)
         self.assertEqual([events.get(timeout=1)["event"] for _ in range(2)], ["started", "completed"])
-        runtime.submit(selection("next"))
+        factory.assert_not_called()
+        selection("next").execute(runtime)
         self.assertEqual([events.get(timeout=1)["event"] for _ in range(3)], ["started", "audio", "completed"])
 
     def test_receiver_failures_never_strand_next_request(self):
@@ -59,12 +56,12 @@ class LifecycleTests(TestCase):
                     if event["id"] == "good":
                         output.put(event["event"])
 
-                runtime = SpeechRuntime(emit, FailedEngine)
+                runtime = VoXtreamAPI(emit, FailedEngine)
                 try:
                     with self.assertLogs("tts_core.runtime", level="WARNING") as logs:
-                        runtime.submit(selection("bad")._replace(text="fail" if target == "error" else "ok"))
+                        selection("bad", text="fail" if target == "error" else "ok").execute(runtime)
                         self.assertTrue(failed.wait(2))
-                        runtime.submit(selection("good"))
+                        selection("good").execute(runtime)
                         self.assertEqual([output.get(timeout=2) for _ in range(3)], ["started", "audio", "completed"])
                     self.assertNotIn("private message", str(logs.output))
                 finally:
@@ -78,8 +75,8 @@ class LifecycleTests(TestCase):
             release.wait(2)
             return IteratorEngine()
 
-        runtime = SpeechRuntime(output.put, engine)
-        runtime.submit(selection("one"))
+        runtime = VoXtreamAPI(output.put, engine)
+        selection("one").execute(runtime)
         self.assertTrue(started.wait(1))
         self.assertFalse(runtime.close(timeout=0))
         release.set()
@@ -88,14 +85,59 @@ class LifecycleTests(TestCase):
         with self.assertRaises(Empty):
             output.get_nowait()
         with self.assertRaises(RuntimeError):
-            runtime.submit(selection("two"))
+            selection("two").execute(runtime)
 
-    def test_handler_value_error_is_internal_and_wire_requires_utf8(self):
+    def test_only_latest_request_runs_after_a_burst_during_startup(self):
+        started, release, output = Event(), Event(), Queue()
+
+        def engine():
+            started.set()
+            release.wait(5)
+            return IteratorEngine()
+
+        runtime = VoXtreamAPI(output.put, engine)
+        self.addCleanup(runtime.close)
+        self.addCleanup(release.set)
+        selection("old").execute(runtime)
+        self.assertTrue(started.wait(2))
+        self.assertEqual(output.get(timeout=1)["id"], "old")
+        selection("middle").execute(runtime)
+        selection("latest").execute(runtime)
+        runtime.cancel("old")
+        runtime.skip("middle", 0)
+        release.set()
+        events = [output.get(timeout=2) for _ in range(3)]
+        self.assertEqual([(event["id"], event["event"]) for event in events], [
+            ("latest", "started"), ("latest", "audio"), ("latest", "completed"),
+        ])
+
+    def test_wire_requires_utf8(self):
         raw = '{"action":"cancel","id":"one"}'
-        with self.assertRaises(UnicodeError):
-            parse_command(raw.encode("utf-16"))
         with self.assertRaises(ValueError):
-            _run_commands(Mock(lines=lambda: iter([raw.encode()])), {type(parse_command(raw.encode())): Mock(side_effect=ValueError)})
+            Bridge.parse_command(raw.encode("utf-16"))
+
+    def test_invalid_request_does_not_cancel_valid_pending_work(self):
+        output = Queue()
+        runtime = VoXtreamAPI(output.put, IteratorEngine)
+        self.addCleanup(runtime.close)
+        invalid = (
+            {"speakingRate": 9}, {"speakingRate": float("nan")}, {"speakingRate": True},
+            {"language": "bad"}, {"id": ""}, {"text": " "}, {"text": "a" * 24001},
+            {"cleanup": 1}, {"voice": ""},
+        )
+        with runtime._condition:
+            selection("valid").execute(runtime)
+            for fields in invalid:
+                with self.subTest(fields=list(fields)), self.assertRaises(ValueError):
+                    message = selection("invalid").model_dump(by_alias=True)
+                    if "id" in fields:
+                        message.update(fields)
+                    else:
+                        message["params"].update(fields)
+                    Bridge.parse_command(json.dumps(message).encode()).execute(runtime)
+        events = [output.get(timeout=2) for _ in range(3)]
+        self.assertEqual([event["id"] for event in events], ["valid"] * 3)
+        self.assertEqual(events[-1]["event"], "completed")
 
     def test_stop_during_engine_start_allows_next_request(self):
         started, release, output = Event(), Event(), Queue()
@@ -106,13 +148,13 @@ class LifecycleTests(TestCase):
                 raise RuntimeError("Engine fixture was not released.")
             return IteratorEngine()
 
-        runtime = SpeechRuntime(output.put, engine)
+        runtime = VoXtreamAPI(output.put, engine)
         try:
-            runtime.submit(selection("old"))
+            selection("old").execute(runtime)
             self.assertTrue(started.wait(2))
             self.assertEqual(output.get(timeout=2), {"id": "old", "event": "started", "totalSentences": 1})
             runtime.cancel("old")
-            runtime.submit(selection("next"))
+            selection("next").execute(runtime)
             release.set()
             events = [output.get(timeout=2) for _ in range(3)]
             self.assertEqual(
@@ -132,30 +174,3 @@ class LifecycleTests(TestCase):
                 path.write_bytes(b"longer")
                 with self.assertRaisesRegex(SynthesisError, "voice sample changed"):
                     VoiceSample.read_verified(source, fingerprint)
-
-    def test_voice_replacement_between_validation_and_encoding(self):
-        with TemporaryDirectory() as root:
-            directory = Path(root)
-            path = directory / "voice.mp3"
-            path.write_bytes(b"first")
-            engine = VoXtreamEngine.__new__(VoXtreamEngine)
-            engine._voices_dir = directory
-            engine._prompt_key = engine._prompt_encoding = None
-            engine._backend = Mock(voices={})
-            snapshots = []
-
-            def validate(snapshot):
-                snapshots.append(snapshot)
-                replacement = directory / "replacement"
-                replacement.write_bytes(b"second")
-                os.replace(replacement, path)
-
-            engine._backend.validate_mp3.side_effect = validate
-            engine._backend.encode_prompt.side_effect = Path.read_bytes
-            self.assertEqual(engine._prompt("voice.mp3")[1], b"first")
-            self.assertFalse(snapshots[0].exists())
-            self.assertEqual(engine._prompt("voice.mp3")[1], b"second")
-            path.unlink()
-            path.symlink_to(snapshots[0])
-            with self.assertRaises(SynthesisError):
-                engine._prompt("voice.mp3")

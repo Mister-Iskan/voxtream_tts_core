@@ -1,95 +1,46 @@
 import logging
-from base64 import b64encode
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, closing
-from threading import BoundedSemaphore, Condition, Event, Lock, Thread
-from typing import Protocol
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from threading import Condition, Event, Thread
+from typing import TYPE_CHECKING
 
 from . import const
-from .audio import pcm_packets
-from .dto.requests import SpeechRequest
+from .audio import audio_event, pcm_packets
+from .bridge import CommandQueue
+from .cleanup import prepare_text_for_tts
+from .protocol import SpeakParams
+from .session import SpeechSession
 from .synthesis import SynthesisError
-from .synthesis.chunker import TextChunker
-from .synthesis.voxtream import VoXtreamEngine
-from .text.cleanup import prepare_text_for_tts
+from .synthesis.chunker import playback_groups
+from .synthesis.voxtream_bootstrap import create_voxtream_wrapper
 
+if TYPE_CHECKING:
+    from .synthesis.voxtream_backend import VoXtreamWrapper
 
-class SpeechEngine(Protocol):
-    @property
-    def sample_rate(self) -> int: ...
-
-    def iter_pcm(self, text: str, language: str, voice: str, cancel: Event, *, speaking_rate: float) -> Iterator[bytes]: ...
+logger = logging.getLogger(__name__)
 
 
 class EventDeliveryError(RuntimeError):
     """The host callback failed. The current request is no longer deliverable."""
 
 
-class SpeechSession:
-    """Track request cancellation, skipped groups and available audio credits."""
+class VoXtreamAPI:
+    """Own synthesis sessions and serialize access to a single lazy model."""
 
-    def __init__(self, request: SpeechRequest) -> None:
-        self.request = request
-        self.cancelled = Event()
-        self._audio_slots = BoundedSemaphore(const.PREFETCH_PACKETS)
-        self._group_lock = Lock()
-        self._group_index = -1
-        self._group_cancelled = Event()
-        self._skip_through_group = -1
-
-    def reserve_audio_slot(self, group_cancelled: Event) -> bool:
-        while not group_cancelled.is_set():
-            if not self._audio_slots.acquire(timeout=0.1):
-                continue
-            if group_cancelled.is_set():
-                self._audio_slots.release()
-                return False
-            return True
-        return False
-
-    def acknowledge_audio(self) -> None:
-        try:
-            self._audio_slots.release()
-        except ValueError:
-            return
-
-    def stop(self) -> None:
-        with self._group_lock:
-            self.cancelled.set()
-            self._group_cancelled.set()
-
-    def skip(self, group_index: int) -> None:
-        with self._group_lock:
-            self._skip_through_group = max(self._skip_through_group, group_index)
-            if self._group_index <= self._skip_through_group:
-                self._group_cancelled.set()
-
-    def begin_group(self, index: int) -> Event | None:
-        with self._group_lock:
-            if self.cancelled.is_set() or index <= self._skip_through_group:
-                return None
-            self._group_index = index
-            self._group_cancelled = Event()
-            return self._group_cancelled
-
-
-def prepare_playback_groups(request: SpeechRequest) -> list[str]:
-    text = prepare_text_for_tts(request.text) if request.cleanup else " ".join(request.text.split())
-    return TextChunker.playback_groups(text)
-
-
-class SpeechRuntime:
     def __init__(
         self,
         emit: Callable[[dict[str, object]], None],
-        engine_factory: Callable[[], SpeechEngine] = VoXtreamEngine,
+        engine_factory: Callable[[], "VoXtreamWrapper"] | None = None,
+        *,
+        voices_dir: Path = const.DEFAULT_VOICES_DIR,
     ) -> None:
         self._receiver = emit
         self._engine_factory = engine_factory
+        self._voices_dir = voices_dir
         self._engine = None
         self._condition = Condition()
-        self._active: SpeechSession | None = None
-        self._pending: SpeechSession | None = None
+        self._session: SpeechSession | None = None
         self._closed = False
         self._worker = Thread(target=self._serve, name="voxtream-synthesis", daemon=True)
         self._worker.start()
@@ -97,126 +48,133 @@ class SpeechRuntime:
     def _emit(self, event: dict[str, object]) -> None:
         try:
             self._receiver(event)
-        except Exception as error:  # noqa: BLE001
-            logging.getLogger(__name__).warning("Event delivery failed (%s)", type(error).__name__)
+        except Exception as error:
+            logger.warning("Event delivery failed (%s)", type(error).__name__)
             raise EventDeliveryError from None
 
-    def submit(self, request: SpeechRequest) -> None:
+    def report_error(self, request_id: str, error: Exception) -> None:
+        name = type(error).__name__
+        logger.error("Speech request failed (%s)", name)
+        message = str(error) if isinstance(error, SynthesisError) else f"VoXtream3 request failed ({name})."
+        self._emit({"id": request_id, "event": "error", "error": message})
+
+    def speak(self, request_id: str, params: SpeakParams) -> None:
         with self._condition:
             if self._closed or not self._worker.is_alive():
                 raise RuntimeError("The synthesis runtime has stopped.")
-            if self._active is not None:
-                self._active.stop()
-            self._pending = SpeechSession(request)
-            self._condition.notify()
+            self._replace_session(SpeechSession(request_id, params))
 
-    def _find_session(self, request_id: str) -> SpeechSession | None:
-        for session in (self._pending, self._active):
-            if session is not None and session.request.request_id == request_id:
-                return session
-        return None
+    def _replace_session(self, session: SpeechSession | None) -> None:
+        if self._session is not None:
+            self._session.stop()
+        self._session = session
+        self._condition.notify()
+
+    def _matching_session(self, request_id: str) -> SpeechSession | None:
+        session = self._session
+        return session if session and session.request_id == request_id else None
 
     def cancel(self, request_id: str) -> None:
         with self._condition:
-            if self._pending is not None and self._pending.request.request_id == request_id:
-                self._pending = None
-            if self._active is not None and self._active.request.request_id == request_id:
-                self._active.stop()
+            if self._matching_session(request_id):
+                self._replace_session(None)
 
     def skip(self, request_id: str, sentence_index: int) -> None:
         with self._condition:
-            session = self._find_session(request_id)
-            if session is not None:
+            if session := self._matching_session(request_id):
                 session.skip(sentence_index)
 
     def consumed(self, request_id: str) -> None:
         with self._condition:
-            if self._active is not None and self._active.request.request_id == request_id:
-                self._active.acknowledge_audio()
+            if session := self._matching_session(request_id):
+                session.acknowledge_audio()
 
     def close(self, timeout: float = 1.0) -> bool:
         with self._condition:
             self._closed = True
-            self._pending = None
-            if self._active is not None:
-                self._active.stop()
-            self._condition.notify()
+            self._replace_session(None)
         self._worker.join(timeout=timeout)
         return not self._worker.is_alive()
 
-    def _take_session(self) -> SpeechSession | None:
-        """Claim pending work. Closing the runtime clears the pending session."""
-        with self._condition:
-            self._condition.wait_for(lambda: self._pending is not None or self._closed)
-            self._active, self._pending = self._pending, None
-            return self._active
-
     def _serve(self) -> None:
-        while (session := self._take_session()) is not None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._session is not None or self._closed)
+                session = self._session
+                if session is None:
+                    return
             try:
                 self._synthesize(session)
             except EventDeliveryError:
                 session.stop()
             finally:
                 with self._condition:
-                    self._active = None
+                    if self._session is session:
+                        self._session = None
+
+    @staticmethod
+    def prepare_playback_groups(params: SpeakParams) -> list[str]:
+        text = prepare_text_for_tts(params.text) if params.cleanup else " ".join(params.text.split())
+        return playback_groups(text)
 
     def _synthesize(self, session: SpeechSession) -> None:
-        request = session.request
         try:
             if session.cancelled.is_set():
                 return
-            groups = prepare_playback_groups(request)
+            groups = self.prepare_playback_groups(session.params)
             if not groups:
                 raise SynthesisError("The text is empty after cleanup.")
             if session.cancelled.is_set():
                 return
 
-            self._emit({"id": request.request_id, "event": "started", "totalSentences": len(groups)})
-            engine = self._get_engine()
-            sample_rate = engine.sample_rate
+            self._emit({"id": session.request_id, "event": "started", "totalSentences": len(groups)})
             for group_index, group_text in enumerate(groups):
                 if session.cancelled.is_set():
                     return
                 group_cancelled = session.begin_group(group_index)
                 if group_cancelled is None:
                     continue
-                frames = engine.iter_pcm(
-                    group_text, request.language, request.voice, group_cancelled,
-                    speaking_rate=request.speaking_rate,
-                )
-                self._send_group_audio(session, group_index, sample_rate, group_cancelled, frames)
+                self._send_group_audio(session, group_index, group_text, group_cancelled)
         except EventDeliveryError:
             raise
-        except SynthesisError as error:
-            result = {"event": "error", "error": str(error)}
-        except Exception as error:  # noqa: BLE001
-            result = {"event": "error", "error": f"VoXtream3 synthesis failed ({type(error).__name__})."}
+        except Exception as error:
+            if not session.cancelled.is_set():
+                self.report_error(session.request_id, error)
         else:
-            result = {"event": "completed"}
+            if not session.cancelled.is_set():
+                self._emit({"id": session.request_id, "event": "completed"})
 
-        if not session.cancelled.is_set():
-            self._emit({"id": request.request_id, **result})
-
-    def _get_engine(self) -> SpeechEngine:
+    def _send_group_audio(self, session: SpeechSession, group_index: int, text: str, cancelled: Event) -> None:
+        params = session.params
         if self._engine is None:
-            self._engine = self._engine_factory()
-        return self._engine
-
-    def _send_group_audio(
-        self, session: SpeechSession, group_index: int, sample_rate: int, group_cancelled: Event,
-        frames: Iterator[bytes],
-    ) -> None:
-        with ExitStack() as resources:
-            close_frames = getattr(frames, "close", None)
-            if close_frames is not None:
-                resources.callback(close_frames)
-            packets = resources.enter_context(closing(pcm_packets(frames, sample_rate, fast_start=group_index == 0)))
-            for packet in packets:
-                if not session.reserve_audio_slot(group_cancelled):
+            if self._engine_factory is None:
+                self._engine = create_voxtream_wrapper(voices_dir=self._voices_dir, language=params.language)
+            else:
+                self._engine = self._engine_factory()
+        if cancelled.is_set():
+            return
+        sample_rate = self._engine.sample_rate
+        frames = self._engine.iter_pcm(text, params.language, params.voice, cancelled, speaking_rate=params.speaking_rate)
+        with closing(frames):
+            for packet in pcm_packets(frames, sample_rate, fast_start=group_index == 0):
+                if not session.reserve_audio_slot(cancelled):
                     return
-                self._emit({
-                    "id": session.request.request_id, "event": "audio", "sentenceIndex": group_index,
-                    "mimeType": "audio/pcm", "sampleRate": sample_rate, "channels": 1,
-                    "sampleFormat": "s16le", "audioBase64": b64encode(packet).decode("ascii"),
-                })
+                self._emit(audio_event(session.request_id, group_index, sample_rate, packet))
+
+
+class SpeechRuntime:
+    """Run the command loop independently of the synthesis worker."""
+
+    def __init__(self, queue: CommandQueue, api: VoXtreamAPI) -> None:
+        self.queue = queue
+        self.api = api
+
+    def main(self) -> None:
+        try:
+            while (command := self.queue.get()) is not None:
+                try:
+                    command.execute(self.api)
+                except Exception as error:
+                    self.api.report_error(command.request_id, error)
+        except EventDeliveryError:
+            self.queue.close(discard=True)

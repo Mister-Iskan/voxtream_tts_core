@@ -1,68 +1,131 @@
+import json
+import logging
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
 from importlib.resources import files
 from itertools import repeat
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
+from unittest.mock import patch
 
 import certifi
 import numpy as np
 import soundfile
 from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
 from torch import Tensor
+from voxtream import generator
+from voxtream.config import SpeechGeneratorConfig
 from voxtream.resources import resource_path
+from voxtream.utils import model
+from voxtream.utils.generator import setup
+from voxtream.utils.generator.helpers import configure_cpu_threads
+from voxtream.utils.generator.text import LanguageFrontends
 from voxtream.utils.text.ru import stress
 
 from .. import const
 from . import SynthesisError
 from .assets import ModelAssets
-from .chunker import TextChunker
+from .chunker import split_model_utterance
 from .generation_limits import CheckedFrontend, SplitRequired
-from .speaker_encoder import SpeakerEncoderFactory
-from .voxtream_generator import VoXtreamGeneratorFactory
+from .speaker_encoder import load_speaker_encoder
+from .voice_sample import VoiceSample
+
+_RUSSIAN_ACCENT = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")
 
 
-class VoXtreamBackend:
+class VoXtreamWrapper:
     """Owns the VoXtream3 model and adapts its audio output."""
 
-    def __init__(self, *, download: bool) -> None:
+    def __init__(
+        self, *, voices_dir: Path = const.DEFAULT_VOICES_DIR, download: bool = False, language: str | None = None,
+    ) -> None:
+        self._voices_dir = voices_dir.expanduser().absolute()
+        self._prompt_key = None
+        self._prompt_encoding = None
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
         self._download = download
         self._assets = ModelAssets(download=download)
         self._russian_assets_ready = False
-        speaker_encoders = SpeakerEncoderFactory(download=download)
-        try:
-            self._generator = VoXtreamGeneratorFactory(speaker_encoders.create).create(self._assets)
-        except LocalEntryNotFoundError:
-            raise SynthesisError("Local model weights are missing. Run python -m tts_core --prepare.") from None
+        if language == "ru" and not download:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                russian = pool.submit(self._load_russian_frontends)
+                self._generator = self._create_generator()
+                self._generator.ctx.frontends = russian.result()
+        else:
+            self._generator = self._create_generator()
         self._limits = CheckedFrontend(self._generator)
         self._generator.frontend = self._limits
-        self.voices = {
+        self._voices = {
             "male": resource_path("assets/audio/english_male.flac"),
             "female": resource_path("assets/audio/english_female.flac"),
         }
+
+    def _load_russian_frontends(self) -> LanguageFrontends:
+        self._ensure_language_resources("ru")
+        frontends = LanguageFrontends(logging.getLogger("voxtream"))
+        frontends.russian_stress("", [])
+        return frontends
+
+    def _create_generator(self) -> generator.SpeechGenerator:
+        create_speaker_encoder = partial(load_speaker_encoder, download=self._download)
+        transformer_with_placeholder_vocab = partial(model.get_llama3_2, vocab_size=1)
+        config_path = resource_path("configs/generator.json")
+        config = SpeechGeneratorConfig(**json.loads(config_path.read_text(encoding="utf-8")))
+        rates = json.loads(resource_path("configs/speaking_rate.json").read_text(encoding="utf-8"))
+
+        try:
+            config.model_repo = str(self._assets.folder(config.model_repo))
+            with (
+                patch.object(model, "get_llama3_2", transformer_with_placeholder_vocab),
+                patch.object(generator, "load_speaker_encoder", create_speaker_encoder),
+                patch.object(setup, "hf_hub_download", self._assets.model_file),
+            ):
+                configure_cpu_threads(config.cpu_threads, inter_op_threads=1)
+                return generator.SpeechGenerator(config, rates)
+        except LocalEntryNotFoundError:
+            raise SynthesisError("VoXtream3 weights are missing. Run python -m tts_core --prepare.") from None
 
     @property
     def sample_rate(self) -> int:
         return self._generator.config.mimi_sr
 
-    def encode_prompt(self, path: Path) -> tuple[Tensor, Tensor]:
-        try:
-            return self._generator.encode_prompt(path)
-        except (OSError, RuntimeError, ValueError, AssertionError):
-            raise SynthesisError("Could not encode the voice sample.") from None
+    def _prompt(self, voice: str):
+        path = self._voices.get(voice)
+        if path is not None:
+            if self._prompt_key != path:
+                self._prompt_encoding = self.encode_prompt(path)
+                self._prompt_key = path
+            return path, self._prompt_encoding
 
-    def generate_pcm(
-        self,
-        path: Path,
-        encoding: tuple[Tensor, Tensor],
-        text: str,
-        language: str,
-        cancel: Event,
-        *,
-        speaking_rate: float,
-    ) -> Iterator[bytes]:
+        sample = VoiceSample(self._voices_dir, voice)
+        with sample.open() as (fingerprint, source):
+            if self._prompt_key != fingerprint:
+                data = sample.read_verified(source, fingerprint)
+                self._prompt_encoding = self._encode_custom_prompt(data)
+                self._prompt_key = fingerprint
+        return sample.path, self._prompt_encoding
+
+    def _encode_custom_prompt(self, data: bytes):
+        with TemporaryDirectory(prefix="tts-voice-") as directory:
+            snapshot = Path(directory) / "sample.mp3"
+            snapshot.write_bytes(data)
+            self.validate_mp3(snapshot)
+            return self.encode_prompt(snapshot)
+
+    def iter_pcm(
+        self, text: str, language: str, voice: str, cancel: Event, *, speaking_rate: float = const.DEFAULT_SPEAKING_RATE
+    ) -> Generator[bytes, None, None]:
+        if cancel.is_set():
+            return
+        path, encoding = self._prompt(voice)
+        if cancel.is_set():
+            return
+        text = _RUSSIAN_ACCENT.sub(r"+\1", text) if language == "ru" else text
         self._ensure_language_resources(language)
         pending_utterances = [text]
         while pending_utterances and not cancel.is_set():
@@ -70,7 +133,7 @@ class VoXtreamBackend:
             try:
                 yield from self._synthesize_utterance(path, encoding, utterance, language, cancel, speaking_rate)
             except SplitRequired:
-                left, right = TextChunker.split_model_utterance(utterance)
+                left, right = split_model_utterance(utterance)
                 pending_utterances.extend((right, left))
 
     def _ensure_language_resources(self, language: str) -> None:
@@ -86,6 +149,12 @@ class VoXtreamBackend:
             model_dir = files("catt_tashkeel").joinpath("onnx_models", "eo_model")
             if not all(model_dir.joinpath(name).is_file() for name in ("encoder.onnx", "decoder.onnx")):
                 raise self._missing_language_resources(language)
+
+    def encode_prompt(self, path: Path) -> tuple[Tensor, Tensor]:
+        try:
+            return self._generator.encode_prompt(path)
+        except (OSError, RuntimeError, ValueError, AssertionError):
+            raise SynthesisError("Could not encode the voice sample.") from None
 
     def _synthesize_utterance(
         self, path: Path, encoding: tuple[Tensor, Tensor], utterance: str, language: str,
@@ -127,14 +196,15 @@ class VoXtreamBackend:
                 sample_rate = sample.samplerate
                 min_frames = const.MIN_VOICE_SAMPLE_SECONDS * sample_rate
                 max_frames = const.MAX_VOICE_SAMPLE_SECONDS * sample_rate
-                if all((
-                    sample.format == "MP3",
-                    sample.subtype == "MPEG_LAYER_III",
-                    sample.channels in (1, 2),
-                    0 < sample_rate <= const.MAX_VOICE_SAMPLE_RATE,
-                    min_frames <= sample.frames <= max_frames,
-                )):
-                    return
+                if (
+                    sample.format == "MP3"
+                    and sample.subtype == "MPEG_LAYER_III"
+                    and sample.channels in (1, 2)
+                    and 0 < sample_rate <= const.MAX_VOICE_SAMPLE_RATE
+                    and min_frames <= sample.frames <= max_frames
+                ):
+                    if len(sample.read(sample.frames, dtype="int16")) == sample.frames:
+                        return
         except (OSError, RuntimeError):
             raise SynthesisError("Could not open the MP3 voice sample.") from None
-        raise SynthesisError("A custom voice needs an MP3 with 3 to 20 seconds of clean speech.")
+        raise SynthesisError("A custom voice needs a complete MP3 with 3 to 20 seconds of clean speech.")

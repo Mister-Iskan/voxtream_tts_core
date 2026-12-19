@@ -1,120 +1,34 @@
 import argparse
-import json
 import os
 import sys
-from collections.abc import Callable, Iterator
-from contextlib import closing, suppress
-from functools import partial
+from contextlib import closing
 from pathlib import Path
-from queue import Full, Queue
-from threading import Event, Lock, Thread
-from typing import TextIO
+from threading import Thread
 
 from . import const
-from .dto.commands import Command, ControlCommand, SkipCommand
-from .dto.requests import SpeechRequest
-from .imports import import_optional
-from .runtime import SpeechRuntime
-from .synthesis.voxtream import VoXtreamEngine, prepare_assets
-
-_protocol = import_optional(".protocol", package=__package__, allow_missing="pydantic")
-
-
-def _command_handlers(runtime: SpeechRuntime) -> dict[type[Command], Callable[..., None]]:
-    control_handlers = {
-        "cancel": runtime.cancel,
-        "consumed": runtime.consumed,
-    }
-
-    def skip(command: SkipCommand) -> None:
-        runtime.skip(command.request_id, command.group_index)
-
-    def control(command: ControlCommand) -> None:
-        control_handlers[command.action](command.request_id)
-
-    return {
-        SpeechRequest: runtime.submit,
-        SkipCommand: skip,
-        ControlCommand: control,
-    }
-
-
-class BridgeInput:
-    """Wake a blocked command consumer when the output pipe disappears."""
-
-    def __init__(self) -> None:
-        self.failed = Event()
-        self._lines: Queue[bytes] = Queue(maxsize=1)
-
-    def disconnect(self) -> None:
-        self.failed.set()
-        with suppress(Full):
-            self._lines.put_nowait(b"")
-
-    def _read(self) -> None:
-        with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as source:
-            try:
-                for line in iter(lambda: source.readline(const.MAX_INPUT_BYTES + 1), b""):
-                    if self.failed.is_set():
-                        return
-                    self._lines.put(line)
-            except OSError:
-                self.disconnect()
-                return
-            self._lines.put(b"")
-
-    def lines(self) -> Iterator[bytes]:
-        Thread(target=self._read, name="tts-stdin", daemon=True).start()
-        for line in iter(self._lines.get, b""):
-            if self.failed.is_set():
-                return
-            yield line
-
-
-class BridgeOutput:
-    def __init__(self, stream: TextIO, disconnect: Callable[[], None]) -> None:
-        self._stream = stream
-        self._disconnect = disconnect
-        self._lock = Lock()
-
-    def emit(self, event: dict[str, object]) -> None:
-        line = json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n"
-        try:
-            with self._lock:
-                self._stream.write(line)
-        except (BrokenPipeError, ConnectionResetError):
-            self._disconnect()
-            raise
-
-
-def _run_commands(reader: BridgeInput, handlers) -> int:
-    if _protocol is None:
-        raise ModuleNotFoundError("Pydantic is required to process JSONL commands.", name="pydantic")
-
-    for line in reader.lines():
-        if len(line) > const.MAX_INPUT_BYTES:
-            return 2
-        try:
-            command = _protocol.parse_command(line)
-        except (TypeError, ValueError, RecursionError):
-            return 2
-        try:
-            handlers[type(command)](command)
-        except (BrokenPipeError, ConnectionResetError):
-            return 1
-    return int(reader.failed.is_set())
+from .synthesis.voxtream_bootstrap import prepare_assets
 
 
 def run_bridge(voices_dir: Path = const.DEFAULT_VOICES_DIR) -> int:
+    try:
+        from .bridge import Bridge, CommandQueue
+        from .runtime import SpeechRuntime, VoXtreamAPI
+    except ModuleNotFoundError as error:
+        if error.name != "pydantic":
+            raise
+        print("Pydantic is required to process JSONL commands.", file=sys.stderr)
+        return 1
+
     output_fd = os.dup(sys.stdout.fileno())
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    reader = BridgeInput()
-    create_engine = partial(VoXtreamEngine, voices_dir=voices_dir)
-    with (
-        os.fdopen(output_fd, "w", encoding="utf-8", newline="\n", buffering=1) as output,
-        closing(SpeechRuntime(BridgeOutput(output, reader.disconnect).emit, create_engine)) as runtime,
-    ):
-        return _run_commands(reader, _command_handlers(runtime))
+    queue = CommandQueue()
+    with os.fdopen(output_fd, "w", encoding="utf-8", newline="\n", buffering=1) as output:
+        bridge = Bridge(queue, output)
+        with closing(VoXtreamAPI(bridge.emit, voices_dir=voices_dir)) as api:
+            source = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+            Thread(target=bridge.read, args=(source,), name="tts-stdin", daemon=True).start()
+            SpeechRuntime(queue, api).main()
+    return bridge.exit_code
 
 
 def main() -> int:

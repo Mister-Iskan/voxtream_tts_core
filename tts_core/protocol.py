@@ -1,104 +1,76 @@
-"""Validate the JSONL sent by Obsidian and convert it to runtime commands."""
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Annotated, Literal
 
-import json
-from typing import Annotated, Literal
-
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    TypeAdapter,
-    ValidationError,
-    field_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from . import const
-from .dto.commands import Command, ControlCommand, SkipCommand
-from .dto.requests import SpeechRequest
+
+if TYPE_CHECKING:
+    from .runtime import VoXtreamAPI
+
+_CONFIG = ConfigDict(strict=True, frozen=True, hide_input_in_errors=True)
 
 
-class WireModel(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore", hide_input_in_errors=True)
+class Command(BaseModel, ABC):
+    model_config = _CONFIG
+
+    request_id: str = Field(alias="id", min_length=1, max_length=const.MAX_REQUEST_ID_CHARS)
+
+    @abstractmethod
+    def execute(self, api: "VoXtreamAPI") -> None: ...
 
 
-class SpeakParams(WireModel):
-    text: str = Field(max_length=const.MAX_SELECTION)
-    language: str
+class SpeakParams(BaseModel):
+    model_config = _CONFIG
+
+    text: str = Field(max_length=const.MAX_SELECTION, pattern=r"\S")
     voice: str = Field(min_length=1, max_length=const.MAX_VOICE_NAME_CHARS)
     cleanup: bool
     audio_mode: Literal["pcm"] = Field(default="pcm", alias="audioMode")
+    language: str
     speaking_rate: float = Field(
         default=const.DEFAULT_SPEAKING_RATE, alias="speakingRate",
-        ge=const.MIN_SPEAKING_RATE, le=const.MAX_SPEAKING_RATE, allow_inf_nan=False,
+        ge=const.MIN_SPEAKING_RATE, le=const.MAX_SPEAKING_RATE,
     )
 
     @field_validator("language")
     @classmethod
-    def require_supported_language(cls, language: str) -> str:
+    def supported_language(cls, language: str) -> str:
         if language not in const.LANGUAGES:
             raise ValueError("Unsupported VoXtream3 language code.")
         return language
 
-    @field_validator("text")
-    @classmethod
-    def require_nonblank(cls, text: str) -> str:
-        if not text.strip():
-            raise ValueError("The speech text is empty.")
-        return text
 
-
-class RequestMessage(WireModel):
-    request_id: str = Field(alias="id", min_length=1, max_length=const.MAX_REQUEST_ID_CHARS)
-
-
-class SpeakMessage(RequestMessage):
-    action: Literal["speak"]
+class SpeakCommand(Command):
+    action: Literal["speak"] = "speak"
     params: SpeakParams
 
-    def to_command(self) -> SpeechRequest:
-        params = self.params
-        return SpeechRequest(
-            self.request_id, params.text, params.language, params.voice, params.cleanup, params.speaking_rate,
-        )
+    def execute(self, api: "VoXtreamAPI") -> None:
+        api.speak(self.request_id, self.params)
 
 
-class SkipMessage(RequestMessage):
-    action: Literal["skip"]
+class CancelCommand(Command):
+    action: Literal["cancel"] = "cancel"
+
+    def execute(self, api: "VoXtreamAPI") -> None:
+        api.cancel(self.request_id)
+
+
+class SkipCommand(Command):
+    action: Literal["skip"] = "skip"
     group_index: int = Field(alias="sentenceIndex", ge=0, lt=const.MAX_SELECTION)
 
-    def to_command(self) -> SkipCommand:
-        return SkipCommand(self.request_id, self.group_index)
+    def execute(self, api: "VoXtreamAPI") -> None:
+        api.skip(self.request_id, self.group_index)
 
 
-class ControlMessage(RequestMessage):
-    action: Literal["cancel", "consumed"]
+class ConsumedCommand(Command):
+    action: Literal["consumed"] = "consumed"
 
-    def to_command(self) -> ControlCommand:
-        return ControlCommand(self.action, self.request_id)
-
-
-_WIRE_COMMAND = TypeAdapter(Annotated[SpeakMessage | SkipMessage | ControlMessage, Field(discriminator="action")])
-_FIELD_ERRORS = {
-    "id": "Invalid request ID.",
-    "language": "Unsupported VoXtream3 language code.",
-    "sentenceIndex": "Invalid playback group index.",
-    "audioMode": "Only PCM audio is supported.",
-    "speakingRate": "Speaking rate must be between 2 and 6 syllables per second.",
-}
-_INVALID_PARAMS = "Invalid speech parameters."
+    def execute(self, api: "VoXtreamAPI") -> None:
+        api.consumed(self.request_id)
 
 
-def parse_command(line: bytes) -> Command:
-    message = json.loads(line.decode("utf-8"))
-    if not isinstance(message, dict):
-        raise TypeError("Expected a JSON object.")
-    try:
-        return _WIRE_COMMAND.validate_python(message).to_command()
-    except ValidationError as error:
-        issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
-        if issue["type"] in ("union_tag_not_found", "union_tag_invalid"):
-            raise ValueError("Unknown command.") from None
-        location = issue["loc"]
-        if location == ("speak", "params"):
-            raise TypeError(_INVALID_PARAMS) from None
-        raise ValueError(_FIELD_ERRORS.get(location[-1], _INVALID_PARAMS)) from None
+COMMAND_ADAPTER = TypeAdapter(Annotated[
+    SpeakCommand | CancelCommand | SkipCommand | ConsumedCommand, Field(discriminator="action"),
+])

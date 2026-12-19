@@ -1,21 +1,29 @@
 import os
-from importlib import import_module
+from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from huggingface_hub.errors import LocalEntryNotFoundError
-
-from tts_core import SpeechRequest, SpeechRuntime, SynthesisError, VoXtreamEngine, const
+from tts_core import const
+from tts_core.protocol import SpeakCommand, SpeakParams
+from tts_core.runtime import VoXtreamAPI
+from tts_core.synthesis import SynthesisError
+from tts_core.synthesis.voxtream_bootstrap import create_voxtream_wrapper, import_backend
 
 
 @skipUnless(os.getenv("ISKAN_LIVE") == "1", "requires prepared VoXtream3 weights")
 class LiveSynthesisTests(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.engine = VoXtreamEngine()
-        cls.generator = cls.engine._backend._generator
+        cls.engine = create_voxtream_wrapper(language="ru")
+        cls.generator = cls.engine._generator
+
+    def test_russian_stress_survives_startup_and_is_reused(self):
+        frontends = self.generator.ctx.frontends
+        with patch.object(import_backend().stress, "load", side_effect=AssertionError("second load")):
+            self.assertEqual(frontends.russian_stress("такая", ["такая"]), ["так+ая"])
 
     def test_multilingual_catalog_matches_the_loaded_model(self):
         self.assertEqual(set(const.LANGUAGES), set(self.generator.languages))
@@ -25,6 +33,8 @@ class LiveSynthesisTests(TestCase):
                 self.assertTrue(list(self.engine.iter_pcm(text, language, "male", Event())))
 
     def test_wrapped_cache_error_suggests_preparing_the_language(self):
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
         error = OSError("Could not load the model")
         error.__cause__ = LocalEntryNotFoundError("The model is absent from the cache")
         text = const.LANGUAGES["th"]["sample"]
@@ -52,7 +62,7 @@ class LiveSynthesisTests(TestCase):
     def test_phone_limit_keeps_whole_text(self):
         _, encoding = self.engine._prompt("male")
         text = "This is a test. Here is another sentence. The final message."
-        utterance = self.engine._backend._synthesize_utterance
+        utterance = self.engine._synthesize_utterance
         completed_parts = []
 
         def capture(path, encoding, part, language, cancel, speaking_rate):
@@ -61,7 +71,7 @@ class LiveSynthesisTests(TestCase):
 
         with (
             patch.object(self.generator.config, "max_phone_tokens", encoding[0].shape[-1] + 30),
-            patch.object(self.engine._backend, "_synthesize_utterance", side_effect=capture),
+            patch.object(self.engine, "_synthesize_utterance", side_effect=capture),
         ):
             self.assertTrue(list(self.engine.iter_pcm(text, "en", "male", Event())))
         self.assertGreater(len(completed_parts), 1)
@@ -72,7 +82,8 @@ class LiveSynthesisTests(TestCase):
         first = "This is a test. Here is another sentence. The final message."
         second = "Skip worked."
         events = Queue()
-        request = SpeechRequest("skip", f"{first} {second}", "en", "male", False)
+        params = SpeakParams(text=f"{first} {second}", language="en", voice="male", cleanup=False)
+        request = SpeakCommand(id="skip", params=params)
 
         def emit(event):
             if event["event"] == "audio":
@@ -86,9 +97,9 @@ class LiveSynthesisTests(TestCase):
             patch.object(self.generator.config, "max_phone_tokens", encoding[0].shape[-1] + 30),
             patch.object(self.generator, "generate_stream", wraps=self.generator.generate_stream) as synth,
         ):
-            runtime = SpeechRuntime(emit, lambda: self.engine)
+            runtime = VoXtreamAPI(emit, lambda: self.engine)
             try:
-                runtime.submit(request)
+                request.execute(runtime)
                 self.assertEqual(events.get(timeout=10)["totalSentences"], 2)
                 self.assertEqual(events.get(timeout=10)["sentenceIndex"], 0)
                 event = events.get(timeout=10)
@@ -112,11 +123,64 @@ class LiveSynthesisTests(TestCase):
         self.assertEqual(list(stream), [])
         self.assertTrue(list(self.engine.iter_pcm("Следующий запрос.", "ru", "female", Event())))
 
-    def test_factory_restores_hooks_when_initialization_fails(self):
-        factory = import_module("tts_core.synthesis.voxtream_generator")
-        generator, setup = factory.generator, factory.setup
+
+class GeneratorSetupTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "PYTHAINLP_OFFLINE": "1"}):
+            cls.backend = import_backend()
+
+    def test_missing_weights_suggest_prepare_before_generator_init(self):
+        error = self.backend.LocalEntryNotFoundError("missing")
+        with (
+            patch("tts_core.synthesis.assets.snapshot_download", side_effect=error),
+            self.assertRaisesRegex(SynthesisError, "--prepare"),
+        ):
+            self.backend.VoXtreamWrapper(download=False)
+
+    def test_only_russian_startup_preloads_verified_stress(self):
+        wrapper = self.backend.VoXtreamWrapper
+        with (
+            patch.object(wrapper, "_create_generator") as create,
+            patch.object(self.backend, "CheckedFrontend"),
+            patch.object(self.backend, "LanguageFrontends") as frontends,
+            patch.object(self.backend, "ModelAssets") as assets,
+            patch.object(self.backend.stress, "koziev_folder", return_value=Path("verified")),
+        ):
+            wrapper(language="en")
+            wrapper(language="ru", download=True)
+            frontends.assert_not_called()
+            assets.return_value.verify_accent_copy.side_effect = SynthesisError("bad copy")
+            with self.assertRaisesRegex(SynthesisError, "bad copy"):
+                wrapper(language="ru")
+            frontends.assert_not_called()
+            assets.return_value.verify_accent_copy.side_effect = None
+            engine = wrapper(language="ru")
+            engine._ensure_language_resources("ru")
+            self.assertEqual(assets.return_value.verify_accent_copy.call_count, 2)
+            frontends.return_value.russian_stress.assert_called_once_with("", [])
+            self.assertIs(create.return_value.ctx.frontends, frontends.return_value)
+
+    def test_truncated_voice_cannot_pass_by_header_alone(self):
+        import numpy as np
+        import soundfile
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp3"
+            sample_rate = 48_000
+            frames = np.zeros(3 * sample_rate, dtype="float32")
+            soundfile.write(path, frames, sample_rate)
+            self.backend.VoXtreamWrapper.validate_mp3(path)
+            data = path.read_bytes()
+            path.write_bytes(data[:len(data) // 2])
+            with self.assertRaises(SynthesisError):
+                self.backend.VoXtreamWrapper.validate_mp3(path)
+
+    def test_wrapper_restores_hooks_when_initialization_fails(self):
+        generator, setup = self.backend.generator, self.backend.setup
 
         original_encoder, original_lookup = generator.load_speaker_encoder, setup.hf_hub_download
+        transformer = self.backend.model.get_llama3_2
 
         class Assets:
             def folder(self, repo):
@@ -127,11 +191,92 @@ class LiveSynthesisTests(TestCase):
 
         def fail(config, rates):
             self.assertFalse(config.cache_prompt)
+            with patch.object(self.backend.model.llama3_2, "llama3_2") as build:
+                self.backend.model.MODEL_POOL["phone_former"]()
+                self.assertEqual(build.call_args.kwargs["vocab_size"], 1)
             self.assertEqual(generator.load_speaker_encoder(config=config, device="cpu", dtype=None), "encoder")
             self.assertEqual(setup.hf_hub_download(config.mimi_repo, config.mimi_name), config.mimi_name)
             raise RuntimeError("fixture")
 
-        with patch.object(generator, "SpeechGenerator", side_effect=fail), self.assertRaisesRegex(RuntimeError, "fixture"):
-            factory.VoXtreamGeneratorFactory(lambda checkpoint: "encoder").create(Assets())
+        with (
+            patch.object(self.backend, "ModelAssets", return_value=Assets()),
+            patch.object(self.backend, "load_speaker_encoder", return_value="encoder") as encoder,
+            patch.object(generator, "SpeechGenerator", side_effect=fail),
+            self.assertRaisesRegex(RuntimeError, "fixture"),
+        ):
+            self.backend.VoXtreamWrapper(download=False)
+        self.assertFalse(encoder.call_args.kwargs["download"])
         self.assertIs(generator.load_speaker_encoder, original_encoder)
         self.assertIs(setup.hf_hub_download, original_lookup)
+        self.assertIs(self.backend.model.get_llama3_2, transformer)
+
+    def test_whole_text_keeps_selected_language_and_manual_stress(self):
+        source = "Позвони́ и проверь не-ASCII символы."
+        engine = self.backend.VoXtreamWrapper.__new__(self.backend.VoXtreamWrapper)
+        engine._ensure_language_resources = Mock()
+        engine._synthesize_utterance = Mock(return_value=(b"audio",))
+        path, encoding, cancel = Path("voice.flac"), object(), Event()
+        with patch.object(engine, "_prompt", return_value=(path, encoding)):
+            for language, expected in (("ru", "Позвон+и и проверь не-ASCII символы."), ("en", source)):
+                with self.subTest(language=language):
+                    frames = engine.iter_pcm(source, language, "female", cancel, speaking_rate=4.5)
+                    self.assertEqual(list(frames), [b"audio"])
+                    engine._synthesize_utterance.assert_called_once_with(
+                        path, encoding, expected, language, cancel, 4.5,
+                    )
+                    engine._synthesize_utterance.reset_mock()
+
+    def test_custom_voice_is_resolved_inside_the_configured_directory(self):
+        with TemporaryDirectory() as directory:
+            engine = self.backend.VoXtreamWrapper.__new__(self.backend.VoXtreamWrapper)
+            engine._voices_dir = Path(directory)
+            engine._prompt_key = engine._prompt_encoding = None
+            engine._voices = {}
+            engine.validate_mp3 = Mock()
+            engine.encode_prompt = Mock()
+            path = engine._voices_dir / "sample.mp3"
+            path.write_bytes(b"fixture")
+            expected = (path, engine.encode_prompt.return_value)
+            self.assertEqual(engine._prompt("sample.mp3"), expected)
+            self.assertEqual(engine._prompt("sample.mp3"), expected)
+            snapshot = engine.validate_mp3.call_args.args[0]
+            self.assertNotEqual(snapshot, path)
+            self.assertFalse(snapshot.exists())
+            engine.encode_prompt.assert_called_once_with(snapshot)
+            with self.assertRaisesRegex(SynthesisError, "MP3 filename"):
+                engine._prompt("../sample.mp3")
+            with self.assertRaisesRegex(SynthesisError, "MP3 filename"):
+                engine._prompt(r"folder\sample.mp3")
+            (engine._voices_dir / "folder.mp3").mkdir()
+            for name in ("missing.mp3", "folder.mp3"):
+                with self.subTest(name=name), self.assertRaisesRegex(SynthesisError, "Voice sample not found"):
+                    engine._prompt(name)
+
+    def test_voice_replacement_between_validation_and_encoding(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            path = directory / "voice.mp3"
+            path.write_bytes(b"first")
+            engine = self.backend.VoXtreamWrapper.__new__(self.backend.VoXtreamWrapper)
+            engine._voices_dir = directory
+            engine._prompt_key = engine._prompt_encoding = None
+            engine._voices = {}
+            engine.validate_mp3 = Mock()
+            engine.encode_prompt = Mock()
+            snapshots = []
+
+            def validate(snapshot):
+                snapshots.append(snapshot)
+                replacement = directory / "replacement"
+                replacement.write_bytes(b"second")
+                os.replace(replacement, path)
+
+            engine.validate_mp3.side_effect = validate
+            engine.encode_prompt.side_effect = Path.read_bytes
+            self.assertEqual(engine._prompt("voice.mp3")[1], b"first")
+            self.assertFalse(snapshots[0].exists())
+            self.assertEqual(engine._prompt("voice.mp3")[1], b"second")
+            path.unlink()
+            path.symlink_to(snapshots[0])
+            with self.assertRaises(SynthesisError):
+                engine._prompt("voice.mp3")

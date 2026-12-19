@@ -7,10 +7,6 @@ SENTENCE_BOUNDARY_PATTERN = re.compile(
     r"[.?!;:…]+[\"')\]»”]*(?=\s|$)|[。！？؟۔।॥։።]+[\"')\]»”」』】）]*",
 )
 
-INVISIBLE_CHARACTER_PATTERN = re.compile(r"[\u200B-\u200D\uFEFF\uE000-\uF8FF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]")
-INLINE_CODE_BODY = r"[^`\r\n]+"
-INLINE_CODE_PATTERN = re.compile(rf"`({INLINE_CODE_BODY})`")
-
 MAX_INPUT_BYTES = 192 * 1024
 MAX_SELECTION = 24_000
 MAX_REQUEST_ID_CHARS = 96
@@ -38,4 +34,3 @@ UTTERANCE_SPEECH_TIME_FRACTION = 0.75
 SPEAKER_CHECKPOINT = "b3-vb2+vox2+cnc2_v0-lm"
 SPEAKER_CHECKPOINT_SHA256 = "53a581b5e579f362c86ee5909821a9241e1742bc721d2a285770b61f776da726"
 MACOS_ESPEAK_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
-RUSSIAN_ACCENT_PATTERN = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")

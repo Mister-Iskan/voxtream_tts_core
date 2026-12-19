@@ -1,9 +1,15 @@
 from unittest import TestCase
 
-from tts_core.text.cleanup import prepare_text_for_tts
+from tts_core.cleanup import prepare_text_for_tts
 
 
 class CleanupTests(TestCase):
+    def test_multiplication_and_emphasis_keep_their_meaning(self):
+        for expression in ("2*3*4 = 24", "2 * 3 * 4", "2 * 3 и 4 * 5", "2*10"):
+            with self.subTest(expression=expression):
+                source = f"**Пример**: {expression}, затем *проверка*."
+                self.assertEqual(prepare_text_for_tts(source), f"Пример: {expression}, затем проверка.")
+
     def test_wrapped_pdf_words_and_paragraphs(self):
         for space in (" ", "\t", "\u00a0", "\u2009", "\u202f"):
             for hyphen in ("-", "\u00ad"):

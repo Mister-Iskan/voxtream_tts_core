@@ -1,7 +1,16 @@
+from base64 import b64encode
 from collections.abc import Iterator
 
 from . import const
 from .synthesis import SynthesisError
+
+
+def audio_event(request_id: str, group_index: int, sample_rate: int, packet: bytes) -> dict[str, object]:
+    return {
+        "id": request_id, "event": "audio", "sentenceIndex": group_index,
+        "mimeType": "audio/pcm", "sampleRate": sample_rate, "channels": 1,
+        "sampleFormat": "s16le", "audioBase64": b64encode(packet).decode("ascii"),
+    }
 
 
 def pcm_packets(frames: Iterator[bytes], sample_rate: int, *, fast_start: bool) -> Iterator[bytes]:

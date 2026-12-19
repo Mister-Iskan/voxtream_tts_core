@@ -22,39 +22,34 @@ class SpeakerEncoder(nn.Module):
         return from_numpy(embedding).to(waveform)
 
 
-class SpeakerEncoderFactory:
-    """Verifies the checkpoint before opening a CPU ONNX session."""
+def _verified_speaker_checkpoint(checkpoint: str, *, download: bool) -> Path:
+    if checkpoint != const.SPEAKER_CHECKPOINT:
+        raise SynthesisError("Unknown speaker encoder checkpoint.")
 
-    def __init__(self, *, download: bool) -> None:
-        cache_base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        self._cache_dir = cache_base / "redimnet2-onnx"
-        self._download = download
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "redimnet2-onnx"
+    if download:
+        path = download_model(checkpoint, cache_dir)
+    else:
+        path = cache_dir / "models-v1" / get_model_spec(checkpoint).filename
 
-    def create(self, checkpoint: str) -> SpeakerEncoder:
-        path = self._verified_speaker_checkpoint(checkpoint)
-        return self._create_speaker_encoder(path)
+    if not path.is_file():
+        raise SynthesisError("The speaker encoder is missing. Run python -m tts_core --prepare.")
 
-    def _verified_speaker_checkpoint(self, checkpoint: str) -> Path:
-        if checkpoint != const.SPEAKER_CHECKPOINT:
-            raise SynthesisError("Unknown speaker encoder checkpoint.")
+    with path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != const.SPEAKER_CHECKPOINT_SHA256:
+            raise SynthesisError("Speaker encoder checksum mismatch.")
+    return path
 
-        if self._download:
-            path = download_model(checkpoint, self._cache_dir)
-        else:
-            path = self._cache_dir / "models-v1" / get_model_spec(checkpoint).filename
 
-        if not path.is_file():
-            raise SynthesisError("The speaker encoder is missing. Run python -m tts_core --prepare.")
+def _create_speaker_encoder(path: Path) -> SpeakerEncoder:
+    options = SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    encoder = ReDimNet2(path, providers=["CPUExecutionProvider"], session_options=options)
+    return SpeakerEncoder(encoder).eval()
 
-        with path.open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != const.SPEAKER_CHECKPOINT_SHA256:
-                raise SynthesisError("Speaker encoder checksum mismatch.")
-        return path
 
-    @staticmethod
-    def _create_speaker_encoder(path: Path) -> SpeakerEncoder:
-        options = SessionOptions()
-        options.intra_op_num_threads = 2
-        options.inter_op_num_threads = 1
-        encoder = ReDimNet2(path, providers=["CPUExecutionProvider"], session_options=options)
-        return SpeakerEncoder(encoder).eval()
+def load_speaker_encoder(config, device, dtype, *, download: bool) -> SpeakerEncoder:
+    checkpoint = f"{config.spk_enc_model_name}-{config.spk_enc_dataset}-{config.spk_enc_train_type}"
+    path = _verified_speaker_checkpoint(checkpoint, download=download)
+    return _create_speaker_encoder(path)
