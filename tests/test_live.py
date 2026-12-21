@@ -13,7 +13,7 @@ from tts_core.synthesis import SynthesisError
 from tts_core.synthesis.voxtream_bootstrap import create_voxtream_wrapper, import_backend
 
 
-@skipUnless(os.getenv("ISKAN_LIVE") == "1", "requires prepared VoXtream3 weights")
+@skipUnless(os.getenv("VOXTREAM3_LIVE") == "1", "requires prepared VoXtream3 weights")
 class LiveSynthesisTests(TestCase):
     @classmethod
     def setUpClass(cls):

@@ -1,4 +1,4 @@
-# Iskan TTS Core
+# Voxtream3 TTS Core
 
 Локальное ядро VoXtream3 для плагина Obsidian. Плагин передаёт всё выделение одной командой JSONL через `stdin`. Ядро возвращает PCM-пакеты по мере синтеза и отправляет события через `stdout`. Синтез использует подготовленные локальные веса.
 
@@ -23,6 +23,17 @@ python3.13 -m venv .venv
 ```sh
 .venv/bin/python -m tts_core --prepare --language ar --language he --language th
 ```
+
+### Сборка окружения плагина
+
+Для CPython 3.13 в активированном окружении вместо обычного `pip install .` используйте:
+
+- macOS ARM64: `python -m pip install -c constraints/macos-arm64-py313.txt .`
+- Windows x64: `python -m pip install -c constraints/windows-x64-py313.txt .`
+
+Оба файла входят в исходный архив. Зависимости объявлены в `pyproject.toml`, а файлы в `constraints/` ограничивают их версии.
+Для Windows версии подобраны кросс-платформенно. Перед выпуском нужна проверка на Windows x64.
+Для сборки `llama-cpp-python` из исходников на сборочной машине нужны CMake и MSVC с поддержкой C++.
 
 ## Запуск ядра из Obsidian
 
@@ -108,7 +119,5 @@ stdin → Bridge.dispatch() → CommandQueue → SpeechRuntime.main()
 будят рабочий поток без таймера. Если канал связи оборвался, плагину нужно запустить новый процесс.
 
 Для тестов без весов выполните `python -m unittest discover -s tests`. Для регрессий на настоящей
-модели запустите тот же набор с переменной окружения `ISKAN_LIVE=1`. При проверке установленного
+модели запустите тот же набор с переменной окружения `VOXTREAM3_LIVE=1`. При проверке установленного
 wheel поместите каталог tests отдельно от исходников и запускайте из временного каталога.
-Файл `constraints-macos-arm64-py313.txt` фиксирует версии тестового окружения для этой платформы.
-Он применяется через `pip install -c constraints-macos-arm64-py313.txt .`.
