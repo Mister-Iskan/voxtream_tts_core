@@ -24,6 +24,10 @@ python3.13 -m venv .venv
 .venv/bin/python -m tts_core --prepare --language ar --language he --language th
 ```
 
+### Локальная сборка релиза
+
+`.venv/bin/python build_release.py` — офлайн-сборка с повторной проверкой воспроизводимости.
+
 ### Сборка окружения плагина
 
 Для CPython 3.13 в активированном окружении вместо обычного `pip install .` используйте:
