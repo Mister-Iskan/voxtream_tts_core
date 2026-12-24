@@ -6,39 +6,6 @@
 
 Код ядра — [MIT](LICENSE). Зависимости и веса моделей распространяются по своим лицензиям. Для [весов VoXtream3](https://huggingface.co/herimor/voxtream3) действует [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
 
-## Установка
-
-Нужны Python 3.12 или 3.13 и системный eSpeak NG в `PATH` (на macOS — `brew install espeak-ng`). Если нет готового колеса `llama-cpp-python` для платформы, понадобится C/C++ toolchain и CMake.
-
-```sh
-python3.13 -m venv .venv
-.venv/bin/python -m pip install .
-.venv/bin/python -m tts_core --prepare
-```
-
-Чтобы установить готовую сборку, передайте её файл `.whl` той же команде `pip install` вместо `.`.
-
-На Windows путь к интерпретатору в окружении — `.venv\Scripts\python.exe`. `--prepare` скачивает общие веса и проверяет синтез на всех языках из каталога. Для выборочной подготовки передайте коды через `--language`. Ресурсы RUAccent проверяются при первом запросе на русском.
-
-```sh
-.venv/bin/python -m tts_core --prepare --language ar --language he --language th
-```
-
-### Локальная сборка релиза
-
-`.venv/bin/python build_release.py` — офлайн-сборка с повторной проверкой воспроизводимости.
-
-### Сборка окружения плагина
-
-Для CPython 3.13 в активированном окружении вместо обычного `pip install .` используйте:
-
-- macOS ARM64: `python -m pip install -c constraints/macos-arm64-py313.txt .`
-- Windows x64: `python -m pip install -c constraints/windows-x64-py313.txt .`
-
-Оба файла входят в исходный архив. Зависимости объявлены в `pyproject.toml`, а файлы в `constraints/` ограничивают их версии.
-Для Windows версии подобраны кросс-платформенно. Перед выпуском нужна проверка на Windows x64.
-Для сборки `llama-cpp-python` из исходников на сборочной машине нужны CMake и MSVC с поддержкой C++.
-
 ## Запуск ядра из Obsidian
 
 В настройках плагина укажите Python из подготовленного окружения. Плагин запускает `python -P -u -m tts_core` и переиспользует загруженную модель между запросами. Ядро завершает работу при закрытии `stdin`, а время простоя контролирует плагин.
@@ -91,9 +58,7 @@ stdin → Bridge.dispatch() → CommandQueue → SpeechRuntime.main()
 | `skip` | `SkipCommand` | `api.skip(request_id, group_index)` |
 | `consumed` | `ConsumedCommand` | `api.consumed(request_id)` |
 
-## Проверки и веса
-
-`python -m unittest discover -s tests` запускает тесты контракта и очереди без загрузки модели.
+## Веса модели
 
 [VoXtream3](https://huggingface.co/herimor/voxtream3) — модель Nikita Torgashov, Gustav Eje Henter и Gabriel Skantze. Веса скачиваются отдельно из официального источника. Не используйте для клонирования чужой голос без согласия.
 
@@ -121,7 +86,3 @@ stdin → Bridge.dispatch() → CommandQueue → SpeechRuntime.main()
 
 Модель загружается только для первой непропущенной группы. При полном буфере отмена и пропуск
 будят рабочий поток без таймера. Если канал связи оборвался, плагину нужно запустить новый процесс.
-
-Для тестов без весов выполните `python -m unittest discover -s tests`. Для регрессий на настоящей
-модели запустите тот же набор с переменной окружения `VOXTREAM3_LIVE=1`. При проверке установленного
-wheel поместите каталог tests отдельно от исходников и запускайте из временного каталога.
