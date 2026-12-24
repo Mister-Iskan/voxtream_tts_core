@@ -161,6 +161,41 @@ class GeneratorSetupTests(TestCase):
             frontends.return_value.russian_stress.assert_called_once_with("", [])
             self.assertIs(create.return_value.ctx.frontends, frontends.return_value)
 
+    def test_unicode_russian_model_uses_bytes_on_startup_and_language_switch(self):
+        import pycrfsuite
+
+        class FileTagger:
+            def open(self, name):
+                raise ValueError(f"Error opening model file {name!r}")
+
+            def open_inmemory(self, data):
+                loaded.append(data)
+
+        def load():
+            pycrfsuite.Tagger().open(str(model))
+            return object()
+
+        loaded = []
+        wrapper = self.backend.VoXtreamWrapper
+        with (
+            TemporaryDirectory(prefix="тест ") as directory,
+            patch.object(wrapper, "_create_generator") as create,
+            patch.object(self.backend, "CheckedFrontend"),
+            patch.object(self.backend, "ModelAssets"),
+            patch.object(self.backend.stress, "koziev_folder", return_value=Path(directory)),
+            patch.object(self.backend.stress, "load", side_effect=load),
+            patch.object(pycrfsuite, "Tagger", FileTagger),
+        ):
+            model = Path(directory) / "rupostagger.model"
+            model.write_bytes(b"test model")
+            for language in ("ru", "en"):
+                create.return_value.ctx.frontends = self.backend.LanguageFrontends()
+                engine = wrapper(language=language)
+                engine._ensure_language_resources("ru")
+                engine._ensure_language_resources("ru")
+                self.assertIs(pycrfsuite.Tagger, FileTagger)
+        self.assertEqual(loaded, [b"test model", b"test model"])
+
     def test_truncated_voice_cannot_pass_by_header_alone(self):
         import numpy as np
         import soundfile

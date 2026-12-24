@@ -5,6 +5,7 @@ import re
 from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from copy import copy
 from functools import partial
 from importlib.resources import files
 from itertools import repeat
@@ -43,6 +44,18 @@ def _load_silero_vad():
         return jit.load(stream, map_location="cpu").eval()
 
 
+def _load_unicode_stress(frontends: LanguageFrontends) -> None:
+    import pycrfsuite
+
+    class MemoryTagger(pycrfsuite.Tagger):
+        def open(self, name):
+            self._model_bytes = Path(name).read_bytes()
+            return self.open_inmemory(self._model_bytes)
+
+    with patch.object(pycrfsuite, "Tagger", MemoryTagger):
+        frontends.russian_stress("", [])
+
+
 class VoXtreamWrapper:
     """Owns the VoXtream3 model and adapts its audio output."""
 
@@ -70,10 +83,19 @@ class VoXtreamWrapper:
             "female": resource_path("assets/audio/english_female.flac"),
         }
 
-    def _load_russian_frontends(self) -> LanguageFrontends:
-        self._ensure_language_resources("ru")
-        frontends = LanguageFrontends(logging.getLogger("voxtream"))
-        frontends.russian_stress("", [])
+    def _load_russian_frontends(self, current: LanguageFrontends | None = None) -> LanguageFrontends:
+        try:
+            snapshot = self._assets.folder(stress.REPO)
+        except LocalEntryNotFoundError:
+            raise self._missing_language_resources("ru") from None
+        folder = stress.koziev_folder(snapshot)
+        self._assets.verify_accent_copy(stress.REPO, folder)
+        frontends = copy(current) if current is not None else LanguageFrontends(logging.getLogger("voxtream"))
+        if str(folder).isascii():
+            frontends.russian_stress("", [])
+        else:
+            _load_unicode_stress(frontends)
+        self._russian_assets_ready = True
         return frontends
 
     def _create_generator(self) -> generator.SpeechGenerator:
@@ -144,12 +166,8 @@ class VoXtreamWrapper:
 
     def _ensure_language_resources(self, language: str) -> None:
         if language == "ru" and not self._russian_assets_ready:
-            try:
-                snapshot = self._assets.folder(stress.REPO)
-            except LocalEntryNotFoundError:
-                raise self._missing_language_resources(language) from None
-            self._assets.verify_accent_copy(stress.REPO, stress.koziev_folder(snapshot))
-            self._russian_assets_ready = True
+            context = self._generator.ctx
+            context.frontends = self._load_russian_frontends(context.frontends)
 
         if language == "ar" and not self._download:
             model_dir = files("catt_tashkeel").joinpath("onnx_models", "eo_model")
