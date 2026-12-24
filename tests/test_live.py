@@ -176,10 +176,26 @@ class GeneratorSetupTests(TestCase):
             with self.assertRaises(SynthesisError):
                 self.backend.VoXtreamWrapper.validate_mp3(path)
 
+    def test_silero_loads_from_a_stream_for_unicode_paths(self):
+        from shutil import copyfile
+
+        with TemporaryDirectory(prefix="тест модели ") as directory:
+            package = Path(directory)
+            source = self.backend.files("silero_vad.data").joinpath("silero_vad.jit")
+            copyfile(source, package / "silero_vad.jit")
+            with (
+                patch.object(self.backend, "files", return_value=package),
+                patch.object(self.backend.jit, "load", wraps=self.backend.jit.load) as load,
+            ):
+                detector = self.backend._load_silero_vad()
+            self.assertFalse(detector.training)
+            self.assertTrue(load.call_args.args[0].closed)
+
     def test_wrapper_restores_hooks_when_initialization_fails(self):
         generator, setup = self.backend.generator, self.backend.setup
 
         original_encoder, original_lookup = generator.load_speaker_encoder, setup.hf_hub_download
+        original_vad = generator.load_silero_vad
         transformer = self.backend.model.get_llama3_2
 
         class Assets:
@@ -191,6 +207,7 @@ class GeneratorSetupTests(TestCase):
 
         def fail(config, rates):
             self.assertFalse(config.cache_prompt)
+            self.assertIs(generator.load_silero_vad, self.backend._load_silero_vad)
             with patch.object(self.backend.model.llama3_2, "llama3_2") as build:
                 self.backend.model.MODEL_POOL["phone_former"]()
                 self.assertEqual(build.call_args.kwargs["vocab_size"], 1)
@@ -207,6 +224,7 @@ class GeneratorSetupTests(TestCase):
             self.backend.VoXtreamWrapper(download=False)
         self.assertFalse(encoder.call_args.kwargs["download"])
         self.assertIs(generator.load_speaker_encoder, original_encoder)
+        self.assertIs(generator.load_silero_vad, original_vad)
         self.assertIs(setup.hf_hub_download, original_lookup)
         self.assertIs(self.backend.model.get_llama3_2, transformer)
 

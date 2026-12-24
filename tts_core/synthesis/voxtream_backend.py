@@ -17,7 +17,7 @@ import certifi
 import numpy as np
 import soundfile
 from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
-from torch import Tensor
+from torch import Tensor, jit
 from voxtream import generator
 from voxtream.config import SpeechGeneratorConfig
 from voxtream.resources import resource_path
@@ -36,6 +36,11 @@ from .speaker_encoder import load_speaker_encoder
 from .voice_sample import VoiceSample
 
 _RUSSIAN_ACCENT = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")
+
+
+def _load_silero_vad():
+    with files("silero_vad.data").joinpath("silero_vad.jit").open("rb") as stream:
+        return jit.load(stream, map_location="cpu").eval()
 
 
 class VoXtreamWrapper:
@@ -83,6 +88,7 @@ class VoXtreamWrapper:
             with (
                 patch.object(model, "get_llama3_2", transformer_with_placeholder_vocab),
                 patch.object(generator, "load_speaker_encoder", create_speaker_encoder),
+                patch.object(generator, "load_silero_vad", _load_silero_vad),
                 patch.object(setup, "hf_hub_download", self._assets.model_file),
             ):
                 configure_cpu_threads(config.cpu_threads, inter_op_threads=1)
