@@ -26,6 +26,8 @@ def run_bridge(voices_dir: Path = const.DEFAULT_VOICES_DIR) -> int:
         bridge = Bridge(queue, output)
         with closing(VoXtreamAPI(bridge.emit, voices_dir=voices_dir)) as api:
             source = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+            with open(os.devnull, "rb") as empty:
+                os.dup2(empty.fileno(), sys.stdin.fileno())
             Thread(target=bridge.read, args=(source,), name="tts-stdin", daemon=True).start()
             SpeechRuntime(queue, api).main()
     return bridge.exit_code

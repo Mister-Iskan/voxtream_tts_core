@@ -44,9 +44,9 @@ def send(process, message: dict) -> None:
 
 
 @contextmanager
-def fixture_process():
+def fixture_process(worker=FAKE_WORKER):
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", FAKE_WORKER], cwd=ROOT,
+        [sys.executable, "-u", "-c", worker], cwd=ROOT,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8",
     ) as process:
@@ -119,6 +119,39 @@ class StdioContractTests(TestCase):
             process.stdin.close()
             self.assertEqual(process.wait(timeout=5), 0)
             self.assertEqual(process.stderr.read().strip(), "fixture diagnostics")
+
+    def test_synthesis_subprocess_cannot_read_bridge_commands(self):
+        worker = """
+import subprocess
+import sys
+from tts_core import runner, runtime
+
+class FixtureEngine:
+    sample_rate = 24000
+
+    def __init__(self):
+        result = subprocess.run(
+            [sys.executable, "-S", "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read(1))"],
+            capture_output=True, timeout=2, check=True,
+        )
+        assert not result.stdout
+
+    def iter_pcm(self, *args, **kwargs):
+        yield bytes(480)
+
+runtime.create_voxtream_wrapper = lambda **kwargs: FixtureEngine()
+raise SystemExit(runner.run_bridge())
+"""
+        with fixture_process(worker) as (process, lines):
+            for request_id in ("first", "next"):
+                send(process, {"action": "speak", "id": request_id, "params": {
+                    "text": "Test.", "language": "en", "voice": "male", "cleanup": False,
+                }})
+                for expected in ("started", "audio", "completed"):
+                    event = json.loads(lines.get(timeout=5))
+                    self.assertEqual((event["id"], event["event"]), (request_id, expected))
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=5), 0)
 
     def test_disconnect_exits_even_when_stdin_is_still_open(self):
         with subprocess.Popen(
