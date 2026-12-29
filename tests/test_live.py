@@ -196,6 +196,21 @@ class GeneratorSetupTests(TestCase):
                 self.assertIs(pycrfsuite.Tagger, FileTagger)
         self.assertEqual(loaded, [b"test model", b"test model"])
 
+    def test_unindexed_mp3_uses_complete_audio_frames_not_estimated_duration(self):
+        tag = b"ID3\x03\x00\x00\x00\x00\x40\x00" + bytes(8192)
+        frame_48khz = b"\xff\xfb\x94\xc4" + bytes(380)
+        frame_44khz = b"\xff\xfb\xb2\xc4" + bytes(623)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp3"
+            for audio in (frame_48khz * 125, frame_48khz * 833, frame_44khz * 721):
+                with self.subTest(size=len(audio)):
+                    path.write_bytes(tag + audio + b"TAG" + bytes(125))
+                    self.backend.VoXtreamWrapper.validate_mp3(path)
+            for audio in (frame_48khz * 124, frame_48khz * 834, (frame_44khz * 721)[:-1]):
+                with self.subTest(size=len(audio)), self.assertRaises(SynthesisError):
+                    path.write_bytes(tag + audio)
+                    self.backend.VoXtreamWrapper.validate_mp3(path)
+
     def test_truncated_voice_cannot_pass_by_header_alone(self):
         import numpy as np
         import soundfile
@@ -203,7 +218,7 @@ class GeneratorSetupTests(TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "sample.mp3"
             sample_rate = 48_000
-            frames = np.zeros(3 * sample_rate, dtype="float32")
+            frames = np.zeros(10 * sample_rate, dtype="float32")
             soundfile.write(path, frames, sample_rate)
             self.backend.VoXtreamWrapper.validate_mp3(path)
             data = path.read_bytes()

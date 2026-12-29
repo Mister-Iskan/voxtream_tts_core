@@ -34,7 +34,7 @@ from .assets import ModelAssets
 from .chunker import split_model_utterance
 from .generation_limits import CheckedFrontend, SplitRequired
 from .speaker_encoder import load_speaker_encoder
-from .voice_sample import VoiceSample
+from .voice_sample import VoiceSample, matches_unindexed_mp3
 
 _RUSSIAN_ACCENT = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")
 
@@ -225,9 +225,11 @@ class VoXtreamWrapper:
                     and sample.subtype == "MPEG_LAYER_III"
                     and sample.channels in (1, 2)
                     and 0 < sample_rate <= const.MAX_VOICE_SAMPLE_RATE
-                    and min_frames <= sample.frames <= max_frames
                 ):
-                    if len(sample.read(sample.frames, dtype="int16")) == sample.frames:
+                    decoded = len(sample.read(max_frames + 1, dtype="int16"))
+                    if min_frames <= decoded <= max_frames and (
+                        decoded == sample.frames or matches_unindexed_mp3(path.read_bytes(), sample_rate, decoded)
+                    ):
                         return
         except (OSError, RuntimeError):
             raise SynthesisError("Could not open the MP3 voice sample.") from None

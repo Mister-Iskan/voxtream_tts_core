@@ -8,6 +8,36 @@ from typing import BinaryIO, NamedTuple
 from .. import const
 from . import SynthesisError
 
+_MPEG1_KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MPEG2_KBPS = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+
+
+def matches_unindexed_mp3(data: bytes, rate: int, decoded: int) -> bool:
+    """Without a seek header, libsndfile estimates duration. Check actual Layer III frame boundaries instead."""
+    offset = 0
+    if data.startswith(b"ID3"):
+        tag_size = 0
+        for byte in data[6:10]:
+            tag_size = (tag_size << 7) | byte
+        offset = 10 + tag_size
+    end = len(data) - 128 if data[-128:-125] == b"TAG" else len(data)
+    mpeg1 = rate >= 32_000
+    bitrates = _MPEG1_KBPS if mpeg1 else _MPEG2_KBPS
+    samples_per_frame = 1152 if mpeg1 else 576
+    frame_count, remainder = divmod(decoded, samples_per_frame)
+    if remainder:
+        return False
+    for _ in range(frame_count):
+        if offset + 4 > end or data[offset] != 0xFF or data[offset + 1] & 0xE6 != 0xE2:
+            return False
+        flags = data[offset + 2]
+        kbps = bitrates[flags >> 4]
+        if not kbps:
+            return False
+        padding = (flags >> 1) & 1
+        offset += samples_per_frame * 125 * kbps // rate + padding
+    return offset == end
+
 
 class VoiceFingerprint(NamedTuple):
     path: Path
