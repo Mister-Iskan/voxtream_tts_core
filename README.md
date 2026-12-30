@@ -18,7 +18,9 @@ If the first request is in Russian, the core verifies and loads RUAccent in para
 
 When constructing the transformers, VoXtream 0.3.0 immediately replaces the standard Llama token embedding tables with `Identity`. The core therefore allocates only one row for each table. This does not change the phoneme vocabulary or the model weights. Recheck `prepare_transformer` when upgrading VoXtream.
 
-## JSONL v1 protocol
+## JSONL protocol
+
+By default the core uses v1. With `params.streamVersion: 2` it sends `ready` after model initialization and before audio, with `streamVersion: 2` and `windowPackets: 20`. Each packet is at most 240 ms. Send one `consumed` per played or discarded packet. Older cores can send audio without `ready`; use a three-packet window in that case.
 
 Send one UTF-8 JSON object per line. Each line contains a single command or event. Diagnostics go to `stderr`. Here is a request the Obsidian plugin can send:
 
@@ -29,8 +31,8 @@ Send one UTF-8 JSON object per line. Each line contains a single command or even
 - **Language and text.** `language` specifies one of the [80 supported languages](tts_core/languages.json) for the entire request. VoXtream3 handles numbers and word stress. It preserves manually marked stress in Russian text. Set `cleanup: true` to strip Markdown formatting and rejoin words split across a single line break. Use `cleanup: false` for plain text.
 - **Audio.** The core returns Base64-encoded mono `s16le` packets with a `sampleRate`. Set `audioMode` to `"pcm"` or omit it. Clients that previously used WAV must switch to PCM. Sending `audioMode: "wav"` makes the CLI exit with code 2. The optional `speakingRate` ranges from 2 to 6 syllables per second and defaults to 4.
 - **Text groups.** For `speak`, the core splits text into groups of up to 720 characters. It prefers the last suitable punctuation mark in the second half of a group. Otherwise, it uses the nearest space before the limit. The `sentenceIndex` field identifies the group.
-- **Events.** The usual sequence is `started` → `audio` → `completed`. An `error` can arrive before `started`. Every event includes the request `id`. The `completed` event marks the end of synthesis, not the end of playback.
-- **Acknowledgments.** After playing or discarding each packet, send `{"action":"consumed","id":"read-1"}`. The core pauses after three unacknowledged packets. To load the model silently, send a short phrase in the selected language and voice. Acknowledge each packet immediately instead of sending it to the player.
+- **Events.** In v1 the usual sequence is `started` → `audio` → `completed`. An `error` can arrive before `started`. Every event includes the request `id`. The `completed` event marks the end of synthesis, not the end of playback.
+- **Acknowledgments.** After playing or discarding each packet, send `{"action":"consumed","id":"read-1"}`. In v1 the core pauses after three unacknowledged packets. To load the model silently, send a short phrase in the selected language and voice. Acknowledge each packet immediately instead of sending it to the player.
 - **Cancellation and skipping.** Send `{"action":"cancel","id":"read-1"}` to cancel the request. A canceled request may not emit `completed`. Ignore late events with its old `id`. A new `speak` request replaces the previous one. The `skip` command uses `sentenceIndex` to skip a group, which may contain more than one sentence.
 - **Limits.** Each input line can contain up to 192 KiB. The text limit is 24,000 characters and the `id` limit is 96 characters. An invalid command makes the CLI exit with code 2. Keep `stdin` open while waiting for results.
 
@@ -86,4 +88,4 @@ Normal startup verifies local resources. Missing or corrupt files cause an error
 
 The core checks the metadata of the open MP3 file. On a cache miss, it makes a temporary copy in a private directory. It compares the decoded frame count with the MP3 header to detect truncated files. Validation and encoding use the same copy.
 
-The temporary directory is removed when the operation finishes, including on exceptions. Forcibly terminating the process may leave files in the system’s temporary directory. The encoded voice stays cached in process memory.
+The temporary directory is removed when the operation finishes, including on exceptions. Forcibly terminating the process may leave files in the system’s temporary directory. The last encoding stays in memory. An absolute `VOXTREAM_PROMPT_CACHE` directory enables local safetensors caching keyed by model and voice content. Treat these files as private voice data.

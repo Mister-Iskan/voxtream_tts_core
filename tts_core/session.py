@@ -11,7 +11,8 @@ class SpeechSession:
         self.request_id = request_id
         self.params = params
         self.cancelled = Event()
-        self._available = const.PREFETCH_PACKETS
+        self.capacity = const.STREAM_PACKETS if params.stream_version == 2 else const.PREFETCH_PACKETS
+        self._available = self.capacity
         self._capacity = Condition()
         self._group_index = -1
         self._group_cancelled = Event()
@@ -27,7 +28,7 @@ class SpeechSession:
 
     def acknowledge_audio(self) -> None:
         with self._capacity:
-            if self._available < const.PREFETCH_PACKETS:
+            if self._available < self.capacity:
                 self._available += 1
                 self._capacity.notify()
 

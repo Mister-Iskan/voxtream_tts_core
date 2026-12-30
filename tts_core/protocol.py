@@ -27,6 +27,7 @@ class SpeakParams(BaseModel):
     voice: str = Field(min_length=1, max_length=const.MAX_VOICE_NAME_CHARS)
     cleanup: bool
     audio_mode: Literal["pcm"] = Field(default="pcm", alias="audioMode")
+    stream_version: int = Field(default=1, alias="streamVersion", ge=1, le=2)
     language: str
     speaking_rate: float = Field(
         default=const.DEFAULT_SPEAKING_RATE, alias="speakingRate",

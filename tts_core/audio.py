@@ -13,12 +13,12 @@ def audio_event(request_id: str, group_index: int, sample_rate: int, packet: byt
     }
 
 
-def pcm_packets(frames: Iterator[bytes], sample_rate: int, *, fast_start: bool) -> Iterator[bytes]:
+def pcm_packets(frames: Iterator[bytes], sample_rate: int, *, fast_start: bool, uniform: bool = False) -> Iterator[bytes]:
     if sample_rate < const.MIN_PCM_SAMPLE_RATE:
         raise SynthesisError("Invalid PCM sample rate.")
 
-    steady_bytes = sample_rate * const.PCM_PACKET_MS // 1000 * const.PCM_SAMPLE_BYTES
     startup_bytes = sample_rate * const.PCM_START_MS // 1000 * const.PCM_SAMPLE_BYTES
+    steady_bytes = startup_bytes if uniform else sample_rate * const.PCM_PACKET_MS // 1000 * const.PCM_SAMPLE_BYTES
     startup_packets_left = const.PCM_START_PACKETS if fast_start else 0
     pending_packet = bytearray()
     for frame in frames:

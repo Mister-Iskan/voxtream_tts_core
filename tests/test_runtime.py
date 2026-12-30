@@ -18,6 +18,43 @@ def request(request_id: str, text: str, *, rate: float = const.DEFAULT_SPEAKING_
 
 
 class VoXtreamAPITests(TestCase):
+    def test_v2_cancel_loading_reuses_engine_and_reports_ready_before_uniform_audio(self):
+        events = Queue()
+        loading, resume = Event(), Event()
+        packet = b"\x01\x00" * 5760
+
+        class Engine:
+            sample_rate = 24_000
+
+            def __init__(self):
+                loading.set()
+                resume.wait(2)
+
+            def iter_pcm(self, *args, **kwargs):
+                yield packet * 6
+
+        runtime = VoXtreamAPI(events.put, Engine)
+        self.addCleanup(runtime.close)
+        self.addCleanup(resume.set)
+        params = SpeakParams(text="Один.", language="ru", voice="male", cleanup=True, streamVersion=2)
+        SpeakCommand(id="old", params=params).execute(runtime)
+        self.assertTrue(loading.wait(2))
+        self.assertEqual(events.get(timeout=1)["event"], "started")
+        SpeakCommand(id="new", params=params).execute(runtime)
+        resume.set()
+        self.assertEqual(events.get(timeout=2)["event"], "started")
+        self.assertEqual(events.get(timeout=1), {"event": "ready", "streamVersion": 2, "windowPackets": 20, "id": "new"})
+        for _ in range(6):
+            self.assertEqual(b64decode(events.get(timeout=1)["audioBase64"]), packet)
+        self.assertEqual(events.get(timeout=1)["event"], "completed")
+
+    def test_v2_first_group_ends_early_without_losing_text(self):
+        text = ("Утром мы вышли из дома. " * 60).strip()
+        params = SpeakParams(text=text, language="ru", voice="male", cleanup=False, streamVersion=2)
+        groups = VoXtreamAPI.prepare_playback_groups(params)
+        self.assertLessEqual(len(groups[0]), 240)
+        self.assertEqual(" ".join(groups), text)
+
     def test_blocked_packet_waits_for_notification_and_skip_wakes_it(self):
         command = request("blocked", "текст")
         session = SpeechSession(command.request_id, command.params)

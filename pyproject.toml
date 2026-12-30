@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voxtream3-tts-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local VoXtream3 synthesis for Obsidian"
 readme = "README.md"
 license = "MIT"
@@ -21,6 +21,7 @@ dependencies = [
     "llama-cpp-python==0.3.38",
     "redimnet2-onnx[cpu]==0.2.0",
     "soundfile>=0.13,<1",
+    "safetensors>=0.7,<1",
     "voxtream==0.3.0",
 ]
 

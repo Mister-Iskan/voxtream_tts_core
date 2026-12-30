@@ -115,7 +115,7 @@ class VoXtreamAPI:
     @staticmethod
     def prepare_playback_groups(params: SpeakParams) -> list[str]:
         text = prepare_text_for_tts(params.text) if params.cleanup else " ".join(params.text.split())
-        return playback_groups(text)
+        return playback_groups(text, quick_start=params.stream_version == 2)
 
     def _synthesize(self, session: SpeechSession) -> None:
         try:
@@ -128,12 +128,21 @@ class VoXtreamAPI:
                 return
 
             self._emit({"id": session.request_id, "event": "started", "totalSentences": len(groups)})
+            ready = False
             for group_index, group_text in enumerate(groups):
                 if session.cancelled.is_set():
                     return
                 group_cancelled = session.begin_group(group_index)
                 if group_cancelled is None:
                     continue
+                if not ready:
+                    self._load_engine(session.params.language)
+                    if session.cancelled.is_set():
+                        return
+                    ready = True
+                    if session.params.stream_version == 2:
+                        self._emit({"id": session.request_id, "event": "ready", "streamVersion": 2,
+                                    "windowPackets": session.capacity})
                 self._send_group_audio(session, group_index, group_text, group_cancelled)
         except EventDeliveryError:
             raise
@@ -144,19 +153,21 @@ class VoXtreamAPI:
             if not session.cancelled.is_set():
                 self._emit({"id": session.request_id, "event": "completed"})
 
-    def _send_group_audio(self, session: SpeechSession, group_index: int, text: str, cancelled: Event) -> None:
-        params = session.params
+    def _load_engine(self, language: str) -> None:
         if self._engine is None:
             if self._engine_factory is None:
-                self._engine = create_voxtream_wrapper(voices_dir=self._voices_dir, language=params.language)
+                self._engine = create_voxtream_wrapper(voices_dir=self._voices_dir, language=language)
             else:
                 self._engine = self._engine_factory()
+
+    def _send_group_audio(self, session: SpeechSession, group_index: int, text: str, cancelled: Event) -> None:
+        params = session.params
         if cancelled.is_set():
             return
         sample_rate = self._engine.sample_rate
         frames = self._engine.iter_pcm(text, params.language, params.voice, cancelled, speaking_rate=params.speaking_rate)
         with closing(frames):
-            for packet in pcm_packets(frames, sample_rate, fast_start=group_index == 0):
+            for packet in pcm_packets(frames, sample_rate, fast_start=group_index == 0, uniform=params.stream_version == 2):
                 if not session.reserve_audio_slot(cancelled):
                     return
                 self._emit(audio_event(session.request_id, group_index, sample_rate, packet))

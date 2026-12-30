@@ -2,10 +2,16 @@ from .. import const
 from . import SynthesisError
 
 
-def playback_groups(text: str) -> list[str]:
+def playback_groups(text: str, *, quick_start: bool = False) -> list[str]:
     """Split text into groups that can be sent to the audio player."""
     groups: list[str] = []
     remaining = text
+    if quick_start and len(text) > const.PLAYBACK_GROUP_MAX_CHARS:
+        ends = [match.end() for match in const.SENTENCE_BOUNDARY_PATTERN.finditer(text, 0, 241)
+                if 80 <= match.end() <= 240]
+        if ends:
+            groups.append(text[:ends[-1]].rstrip())
+            remaining = text[ends[-1]:].lstrip()
     while len(remaining) > const.PLAYBACK_GROUP_MAX_CHARS:
         end = _playback_breakpoint(remaining)
         groups.append(remaining[:end].rstrip())

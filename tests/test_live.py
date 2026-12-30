@@ -130,6 +130,26 @@ class GeneratorSetupTests(TestCase):
         with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "PYTHAINLP_OFFLINE": "1"}):
             cls.backend = import_backend()
 
+    def test_cpu_profiles(self):
+        profile = self.backend.cpu_profile
+        self.assertEqual(profile("win32", 1), (1, 1))
+        self.assertEqual(profile("win32", 4), (3, 1))
+        self.assertEqual(profile("darwin", 8), (4, 2))
+
+    def test_prompt_cache_handles_changed_content_and_damaged_entries(self):
+        import torch
+        from tts_core.synthesis.prompt_cache import cached_prompt
+
+        encode = Mock(return_value=(torch.ones(1, 32, 120, dtype=torch.int64), torch.ones(1, 192)))
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {"VOXTREAM_PROMPT_CACHE": directory}):
+            cached_prompt(b"sample", encode)
+            self.assertTrue(torch.equal(cached_prompt(b"sample", encode)[0], encode.return_value[0]))
+            encode.assert_called_once()
+            next(Path(directory).glob("*.safetensors")).write_bytes(b"partial")
+            cached_prompt(b"sample", encode)
+            cached_prompt(b"changed", encode)
+            self.assertEqual(encode.call_count, 3)
+
     def test_missing_weights_suggest_prepare_before_generator_init(self):
         error = self.backend.LocalEntryNotFoundError("missing")
         with (
@@ -171,7 +191,8 @@ class GeneratorSetupTests(TestCase):
             def open_inmemory(self, data):
                 loaded.append(data)
 
-        def load():
+        def load(*, threads):
+            self.assertIn(threads, (1, 2))
             pycrfsuite.Tagger().open(str(model))
             return object()
 

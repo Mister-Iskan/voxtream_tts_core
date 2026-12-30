@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import sys
 from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -33,10 +34,17 @@ from . import SynthesisError
 from .assets import ModelAssets
 from .chunker import split_model_utterance
 from .generation_limits import CheckedFrontend, SplitRequired
+from .prompt_cache import cached_prompt
 from .speaker_encoder import load_speaker_encoder
 from .voice_sample import VoiceSample, matches_unindexed_mp3
 
 _RUSSIAN_ACCENT = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")
+
+
+def cpu_profile(platform: str, cores: int) -> tuple[int, int]:
+    if platform == "win32":
+        return min(4, max(1, cores - 1)), 1
+    return min(4, cores), 2
 
 
 def _load_silero_vad():
@@ -68,6 +76,7 @@ class VoXtreamWrapper:
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
         self._download = download
         self._assets = ModelAssets(download=download)
+        self._threads, self._accent_threads = cpu_profile(sys.platform, os.cpu_count() or 1)
         self._russian_assets_ready = False
         if language == "ru" and not download:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -91,10 +100,11 @@ class VoXtreamWrapper:
         folder = stress.koziev_folder(snapshot)
         self._assets.verify_accent_copy(stress.REPO, folder)
         frontends = copy(current) if current is not None else LanguageFrontends(logging.getLogger("voxtream"))
-        if str(folder).isascii():
-            frontends.russian_stress("", [])
-        else:
-            _load_unicode_stress(frontends)
+        with patch.object(stress, "load", partial(stress.load, threads=self._accent_threads)):
+            if str(folder).isascii():
+                frontends.russian_stress("", [])
+            else:
+                _load_unicode_stress(frontends)
         self._russian_assets_ready = True
         return frontends
 
@@ -103,6 +113,7 @@ class VoXtreamWrapper:
         transformer_with_placeholder_vocab = partial(model.get_llama3_2, vocab_size=1)
         config_path = resource_path("configs/generator.json")
         config = SpeechGeneratorConfig(**json.loads(config_path.read_text(encoding="utf-8")))
+        config.cpu_threads = self._threads
         rates = json.loads(resource_path("configs/speaking_rate.json").read_text(encoding="utf-8"))
 
         try:
@@ -126,7 +137,7 @@ class VoXtreamWrapper:
         path = self._voices.get(voice)
         if path is not None:
             if self._prompt_key != path:
-                self._prompt_encoding = self.encode_prompt(path)
+                self._prompt_encoding = cached_prompt(path.read_bytes(), lambda: self.encode_prompt(path))
                 self._prompt_key = path
             return path, self._prompt_encoding
 
@@ -134,7 +145,7 @@ class VoXtreamWrapper:
         with sample.open() as (fingerprint, source):
             if self._prompt_key != fingerprint:
                 data = sample.read_verified(source, fingerprint)
-                self._prompt_encoding = self._encode_custom_prompt(data)
+                self._prompt_encoding = cached_prompt(data, lambda: self._encode_custom_prompt(data))
                 self._prompt_key = fingerprint
         return sample.path, self._prompt_encoding
 
