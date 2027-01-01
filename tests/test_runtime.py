@@ -18,6 +18,64 @@ def request(request_id: str, text: str, *, rate: float = const.DEFAULT_SPEAKING_
 
 
 class VoXtreamAPITests(TestCase):
+    def test_v2_only_synthesizes_five_groups_ahead_and_discards_skipped_audio(self):
+        events = Queue()
+        calls = Queue()
+
+        class Engine:
+            sample_rate = 24_000
+
+            def iter_pcm(self, text, *args, **kwargs):
+                calls.put(text)
+                yield bytes(11520)
+
+        runtime = VoXtreamAPI(events.put, Engine)
+        self.addCleanup(runtime.close)
+        params = SpeakParams(text="Один.", language="ru", voice="male", cleanup=True, streamVersion=2)
+        with (
+            patch.object(const, "STREAM_PACKETS", 1),
+            patch.object(runtime, "prepare_playback_groups", return_value=list("abcdefgh")),
+        ):
+            runtime.speak("read", params)
+            self.assertEqual(events.get(timeout=1)["event"], "started")
+            self.assertEqual(events.get(timeout=1)["event"], "ready")
+            self.assertEqual(events.get(timeout=1)["sentenceIndex"], 0)
+            self.assertEqual([calls.get(timeout=1) for _ in range(6)], list("abcdef"))
+            with self.assertRaises(Empty):
+                calls.get(timeout=0.1)
+            runtime.skip("read", 3)
+            for index in range(4, 8):
+                runtime.consumed("read")
+                self.assertEqual(events.get(timeout=1)["sentenceIndex"], index)
+            self.assertEqual(events.get(timeout=1)["event"], "completed")
+
+    def test_v2_cancellation_interrupts_full_audio_queue(self):
+        params = SpeakParams(text="Один.", language="ru", voice="male", cleanup=True, streamVersion=2)
+        session = SpeechSession("read", params)
+        session.begin_group(0)
+        waiting = Event()
+        original_wait = session._capacity.wait
+
+        def wait(timeout=None):
+            waiting.set()
+            return original_wait(timeout)
+
+        with (
+            patch.object(const, "LOOKAHEAD_BYTES", 4),
+            patch.object(session._capacity, "wait", side_effect=wait),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with self.assertRaises(ValueError):
+                session.enqueue(0, bytes(6))
+            self.assertTrue(session.enqueue(0, bytes(4)))
+            blocked = pool.submit(session.enqueue, 0, bytes(2))
+            try:
+                self.assertTrue(waiting.wait(1))
+            finally:
+                session.stop()
+            self.assertFalse(blocked.result(timeout=1))
+            self.assertIsNone(session.next_packet())
+
     def test_v2_cancel_loading_reuses_engine_and_reports_ready_before_uniform_audio(self):
         events = Queue()
         loading, resume = Event(), Event()

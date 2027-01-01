@@ -68,11 +68,15 @@ stdin → Bridge.dispatch() → CommandQueue → SpeechRuntime.main()
 
 ## Plugin compatibility
 
-The core implements the JSONL v1 protocol used by version 0.1.0 of the plugin.
+The core supports JSONL v1 and v2. With `streamVersion: 2`, the core sends `ready` before audio. The player acknowledges each played or discarded packet with `consumed`.
 
 ### Streaming and cancellation
 
 The core preserves the group indices expected by the plugin. For dense text, the adapter may split a group into several model utterances. All packets from the group keep the same index.
+
+In v2 the model streams the current group while preparing the next text. Synthesis can run up to five groups ahead, with at most 16 MiB of unsent PCM. The separate delivery window stays at 20 packets. Playback waits are excluded from CPU tuning.
+
+On Windows and macOS the GGUF backend measures frame generation during ordinary playback and adjusts PyTorch and llama.cpp independently. A fast default skips the trials. When `VOXTREAM_PROMPT_CACHE` is set, the core remembers its choice and loads the voice encoders only on a voice cache miss.
 
 If the model reaches its limit before finishing an utterance, the core emits an `error` even if it has already streamed some audio. Do not replay the portion already received. Cancellation does not require a final event. For an existing request, you can send `skip` even before `started`.
 

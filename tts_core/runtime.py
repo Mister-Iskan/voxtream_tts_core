@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from threading import Condition, Event, Thread
 from typing import TYPE_CHECKING
@@ -128,22 +128,8 @@ class VoXtreamAPI:
                 return
 
             self._emit({"id": session.request_id, "event": "started", "totalSentences": len(groups)})
-            ready = False
-            for group_index, group_text in enumerate(groups):
-                if session.cancelled.is_set():
-                    return
-                group_cancelled = session.begin_group(group_index)
-                if group_cancelled is None:
-                    continue
-                if not ready:
-                    self._load_engine(session.params.language)
-                    if session.cancelled.is_set():
-                        return
-                    ready = True
-                    if session.params.stream_version == 2:
-                        self._emit({"id": session.request_id, "event": "ready", "streamVersion": 2,
-                                    "windowPackets": session.capacity})
-                self._send_group_audio(session, group_index, group_text, group_cancelled)
+            with ExitStack() as cleanup:
+                self._stream_groups(session, groups, cleanup)
         except EventDeliveryError:
             raise
         except Exception as error:
@@ -153,6 +139,47 @@ class VoXtreamAPI:
             if not session.cancelled.is_set():
                 self._emit({"id": session.request_id, "event": "completed"})
 
+    def _stream_groups(self, session: SpeechSession, groups: list[str], cleanup: ExitStack) -> None:
+        sender = None
+        prepare = None
+        ready = False
+        success = False
+        try:
+            for index, text in enumerate(groups):
+                if session.cancelled.is_set():
+                    return
+                cancelled = session.begin_group(index)
+                if cancelled is None:
+                    continue
+                if not ready:
+                    self._load_engine(session.params.language)
+                    if session.cancelled.is_set():
+                        return
+                    ready = True
+                    if session.params.stream_version == 2:
+                        self._emit({"id": session.request_id, "event": "ready", "streamVersion": 2,
+                                    "windowPackets": session.capacity})
+                        sender = Thread(target=self._deliver, args=(session, self._engine.sample_rate),
+                                        name="voxtream-pcm", daemon=True)
+                        sender.start()
+                        if len(groups) > 1 and hasattr(self._engine, "prepare_groups"):
+                            prepare = cleanup.enter_context(self._engine.prepare_groups(session.params.language))
+                following = groups[index + 1] if index + 1 < len(groups) else None
+                self._send_group_audio(session, index, text, cancelled, prepare, following)
+            success = True
+        finally:
+            if sender is not None:
+                session.finish(discard=not success)
+                sender.join()
+
+    def _deliver(self, session: SpeechSession, sample_rate: int) -> None:
+        try:
+            while item := session.next_packet():
+                index, packet = item
+                self._emit(audio_event(session.request_id, index, sample_rate, packet))
+        except EventDeliveryError:
+            session.stop()
+
     def _load_engine(self, language: str) -> None:
         if self._engine is None:
             if self._engine_factory is None:
@@ -160,7 +187,8 @@ class VoXtreamAPI:
             else:
                 self._engine = self._engine_factory()
 
-    def _send_group_audio(self, session: SpeechSession, group_index: int, text: str, cancelled: Event) -> None:
+    def _send_group_audio(self, session: SpeechSession, group_index: int, text: str, cancelled: Event,
+                          prepare: Callable[[str], None] | None, following: str | None) -> None:
         params = session.params
         if cancelled.is_set():
             return
@@ -168,9 +196,16 @@ class VoXtreamAPI:
         frames = self._engine.iter_pcm(text, params.language, params.voice, cancelled, speaking_rate=params.speaking_rate)
         with closing(frames):
             for packet in pcm_packets(frames, sample_rate, fast_start=group_index == 0, uniform=params.stream_version == 2):
-                if not session.reserve_audio_slot(cancelled):
+                if params.stream_version == 2:
+                    if not session.enqueue(group_index, packet):
+                        return
+                    if prepare and following:
+                        prepare(following)
+                        following = None
+                elif not session.reserve_audio_slot(cancelled):
                     return
-                self._emit(audio_event(session.request_id, group_index, sample_rate, packet))
+                else:
+                    self._emit(audio_event(session.request_id, group_index, sample_rate, packet))
 
 
 class SpeechRuntime:

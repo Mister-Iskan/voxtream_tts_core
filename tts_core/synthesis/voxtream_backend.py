@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import re
 import sys
 from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +18,7 @@ import certifi
 import numpy as np
 import soundfile
 from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
-from torch import Tensor, jit
+from torch import Tensor, jit, set_num_threads
 from voxtream import generator
 from voxtream.config import SpeechGeneratorConfig
 from voxtream.resources import resource_path
@@ -33,18 +32,12 @@ from .. import const
 from . import SynthesisError
 from .assets import ModelAssets
 from .chunker import split_model_utterance
+from .cpu import CpuTuner, Profile, cpu_profile
 from .generation_limits import CheckedFrontend, SplitRequired
+from .lookahead import normalize_stress, prepare_ahead
 from .prompt_cache import cached_prompt
 from .speaker_encoder import load_speaker_encoder
 from .voice_sample import VoiceSample, matches_unindexed_mp3
-
-_RUSSIAN_ACCENT = re.compile(r"([АЕЁИОУЫЭЮЯаеёиоуыэюя])\u0301")
-
-
-def cpu_profile(platform: str, cores: int) -> tuple[int, int]:
-    if platform == "win32":
-        return min(4, max(1, cores - 1)), 1
-    return min(4, cores), 2
 
 
 def _load_silero_vad():
@@ -76,7 +69,8 @@ class VoXtreamWrapper:
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
         self._download = download
         self._assets = ModelAssets(download=download)
-        self._threads, self._accent_threads = cpu_profile(sys.platform, os.cpu_count() or 1)
+        cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        self._threads, self._accent_threads = cpu_profile(sys.platform, cores)
         self._russian_assets_ready = False
         if language == "ru" and not download:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -85,12 +79,20 @@ class VoXtreamWrapper:
                 self._generator.ctx.frontends = russian.result()
         else:
             self._generator = self._create_generator()
+        self._cpu = CpuTuner(self._threads, cores, self._apply_profile,
+                             enabled=not download and sys.platform in ("win32", "darwin") and bool(self._generator.gguf))
         self._limits = CheckedFrontend(self._generator)
         self._generator.frontend = self._limits
         self._voices = {
             "male": resource_path("assets/audio/english_male.flac"),
             "female": resource_path("assets/audio/english_female.flac"),
         }
+
+    def _apply_profile(self, profile: Profile) -> None:
+        model = self._generator.model
+        set_num_threads(profile.torch)
+        for stack in (model.temp_former, model.dep_former, model.mog_head.mlp, self._generator.mimi.decoder_transformer):
+            stack.set_threads(profile.llama)
 
     def _load_russian_frontends(self, current: LanguageFrontends | None = None) -> LanguageFrontends:
         try:
@@ -109,7 +111,17 @@ class VoXtreamWrapper:
         return frontends
 
     def _create_generator(self) -> generator.SpeechGenerator:
-        create_speaker_encoder = partial(load_speaker_encoder, download=self._download)
+        deferred = not self._download and bool(os.getenv("VOXTREAM_PROMPT_CACHE"))
+
+        def load_codec(**options):
+            if deferred and "gguf" not in options:
+                return None
+            return setup.load_mimi_model(**options)
+
+        def create_speaker_encoder(**options):
+            if not deferred:
+                return load_speaker_encoder(**options, download=self._download)
+
         transformer_with_placeholder_vocab = partial(model.get_llama3_2, vocab_size=1)
         config_path = resource_path("configs/generator.json")
         config = SpeechGeneratorConfig(**json.loads(config_path.read_text(encoding="utf-8")))
@@ -120,6 +132,7 @@ class VoXtreamWrapper:
             config.model_repo = str(self._assets.folder(config.model_repo))
             with (
                 patch.object(model, "get_llama3_2", transformer_with_placeholder_vocab),
+                patch.object(generator, "load_mimi_model", load_codec),
                 patch.object(generator, "load_speaker_encoder", create_speaker_encoder),
                 patch.object(generator, "load_silero_vad", _load_silero_vad),
                 patch.object(setup, "hf_hub_download", self._assets.model_file),
@@ -156,6 +169,10 @@ class VoXtreamWrapper:
             self.validate_mp3(snapshot)
             return self.encode_prompt(snapshot)
 
+    def prepare_groups(self, language: str):
+        self._ensure_language_resources(language)
+        return prepare_ahead(self._generator.ctx, language)
+
     def iter_pcm(
         self, text: str, language: str, voice: str, cancel: Event, *, speaking_rate: float = const.DEFAULT_SPEAKING_RATE
     ) -> Generator[bytes, None, None]:
@@ -164,7 +181,7 @@ class VoXtreamWrapper:
         path, encoding = self._prompt(voice)
         if cancel.is_set():
             return
-        text = _RUSSIAN_ACCENT.sub(r"+\1", text) if language == "ru" else text
+        text = normalize_stress(text, language)
         self._ensure_language_resources(language)
         pending_utterances = [text]
         while pending_utterances and not cancel.is_set():
@@ -187,6 +204,14 @@ class VoXtreamWrapper:
 
     def encode_prompt(self, path: Path) -> tuple[Tensor, Tensor]:
         try:
+            ctx = self._generator.ctx
+            if ctx.mimi_prompt is None:
+                with patch.object(setup, "hf_hub_download", self._assets.model_file):
+                    ctx.mimi_prompt = setup.load_mimi_model(
+                        ctx.config, ctx.device, ctx.dtype, ctx.config.num_codebooks,
+                    )
+            if ctx.spk_enc is None:
+                ctx.spk_enc = load_speaker_encoder(ctx.config, ctx.device, ctx.dtype, download=self._download)
             return self._generator.encode_prompt(path)
         except (OSError, RuntimeError, ValueError, AssertionError):
             raise SynthesisError("Could not encode the voice sample.") from None
@@ -202,7 +227,7 @@ class VoXtreamWrapper:
                 prompt_audio_path=path, prompt_encoding=encoding, text=utterance,
                 language=language, speaking_rate=repeat(speaking_rate),
             )) as stream:
-                for frame, _ in stream:
+                for frame, _ in self._cpu.frames(stream, cancel):
                     if cancel.is_set():
                         return
                     if frame.size:

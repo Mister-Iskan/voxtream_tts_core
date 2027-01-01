@@ -125,6 +125,10 @@ class LiveSynthesisTests(TestCase):
 
 
 class GeneratorSetupTests(TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("VOXTREAM_PROMPT_CACHE", None)
+
     @classmethod
     def setUpClass(cls):
         with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1", "PYTHAINLP_OFFLINE": "1"}):
@@ -135,6 +139,76 @@ class GeneratorSetupTests(TestCase):
         self.assertEqual(profile("win32", 1), (1, 1))
         self.assertEqual(profile("win32", 4), (3, 1))
         self.assertEqual(profile("darwin", 8), (4, 2))
+
+    def test_cpu_profile_applies_separate_limits_to_all_gguf_stacks(self):
+        wrapper = self.backend.VoXtreamWrapper.__new__(self.backend.VoXtreamWrapper)
+        wrapper._generator = Mock()
+        model = wrapper._generator.model
+        with patch.object(self.backend, "set_num_threads") as set_torch:
+            wrapper._apply_profile(self.backend.Profile(1, 3))
+        set_torch.assert_called_once_with(1)
+        for stack in (model.temp_former, model.dep_former, model.mog_head.mlp, wrapper._generator.mimi.decoder_transformer):
+            stack.set_threads.assert_called_once_with(3)
+
+    def test_voice_encoders_are_loaded_only_on_first_cache_miss(self):
+        wrapper = self.backend.VoXtreamWrapper.__new__(self.backend.VoXtreamWrapper)
+        wrapper._generator = Mock()
+        wrapper._assets = Mock()
+        wrapper._download = False
+        wrapper._threads = 2
+        generator = self.backend.generator
+        context = wrapper._generator.ctx
+
+        def build(config, rates):
+            context.config = config
+            context.mimi_prompt = generator.load_mimi_model(config=config)
+            context.spk_enc = generator.load_speaker_encoder(config=config)
+            return wrapper._generator
+
+        with (
+            patch.dict(os.environ, {"VOXTREAM_PROMPT_CACHE": "voices"}),
+            patch.object(generator, "SpeechGenerator", side_effect=build),
+            patch.object(self.backend, "configure_cpu_threads"),
+            patch.object(self.backend.setup, "load_mimi_model") as codec,
+            patch.object(self.backend, "load_speaker_encoder") as speaker,
+        ):
+            wrapper._create_generator()
+            codec.assert_not_called()
+            speaker.assert_not_called()
+            wrapper.encode_prompt(Path("first.mp3"))
+            wrapper.encode_prompt(Path("second.mp3"))
+            codec.assert_called_once()
+            speaker.assert_called_once()
+            self.assertFalse(speaker.call_args.kwargs["download"])
+
+    def test_next_frontend_runs_once_and_restores_original(self):
+        from tts_core.synthesis.lookahead import prepare_ahead
+
+        native = Mock()
+        output = native.g2p.return_value.return_value
+        output.text, output.words = "вода", ["вода"]
+        native.russian_stress.return_value = ["вод+а"]
+        context = Mock(frontends=native)
+        with prepare_ahead(context, "ru") as schedule:
+            schedule("вода́")
+            self.assertIs(context.frontends.g2p("ru")("вода"), output)
+            self.assertEqual(context.frontends.russian_stress("вода", ["вода"]), ["вод+а"])
+        self.assertIs(context.frontends, native)
+        native.g2p.return_value.assert_called_once_with("вода")
+        native.russian_stress.assert_called_once_with("вода", ["вода"])
+
+    def test_english_preparation_uses_normalized_text_and_keeps_split_parts(self):
+        from tts_core.synthesis.lookahead import prepare_ahead
+
+        native = Mock()
+        native.phonemize.side_effect = lambda text, language: text
+        context = Mock(phonemizer=native)
+        with prepare_ahead(context, "en") as schedule:
+            schedule("only 2")
+            self.assertEqual(context.phonemizer.phonemize("rest", language="en-us"), "rest")
+            self.assertEqual(context.phonemizer.phonemize("only two", language="en-us"), "only two")
+        self.assertIs(context.phonemizer, native)
+        self.assertEqual(native.phonemize.call_count, 2)
 
     def test_prompt_cache_handles_changed_content_and_damaged_entries(self):
         import torch

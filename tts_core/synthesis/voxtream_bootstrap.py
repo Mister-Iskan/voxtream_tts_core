@@ -25,6 +25,9 @@ def create_voxtream_wrapper(
 
 
 def _configure_environment(download: bool) -> None:
+    if sys.platform == "win32":
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        os.environ.setdefault("KMP_BLOCKTIME", "0")
     hf = sys.modules.get("huggingface_hub.constants")
     if hf is not None and hf.HF_HUB_OFFLINE != (not download):
         raise SynthesisError("The Hugging Face mode is already set. Start tts_core in a separate process.")
